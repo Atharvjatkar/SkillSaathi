@@ -20,6 +20,33 @@ const SCRIPT_BUBBLES = [
   { code: 'bn-IN', label: 'শেখো', name: 'Bengali', bg: 'bg-surface', tilt: '-rotate-2' },
 ];
 
+const EXAMPLE_VOICE_PROMPTS = [
+  {
+    text: '“पायथन सीखना है”',
+    bg: 'bg-yellow',
+    tilt: '-rotate-3',
+    pos: 'desk:top-3 desk:left-0',
+  },
+  {
+    text: '“SQL शिकायचं आहे”',
+    bg: 'bg-sky',
+    tilt: 'rotate-2',
+    pos: 'desk:top-6 desk:right-0',
+  },
+  {
+    text: '“Web dev கற்கணும்”',
+    bg: 'bg-green',
+    tilt: '-rotate-2',
+    pos: 'desk:bottom-6 desk:left-0',
+  },
+  {
+    text: '“শেখো how to budget”',
+    bg: 'bg-surface',
+    tilt: 'rotate-3',
+    pos: 'desk:bottom-3 desk:right-0',
+  },
+];
+
 const FEATURED_SKILLS = [
   { skill: 'Python', subtitle: 'Automate boring tasks', bg: 'bg-yellow' },
   { skill: 'SQL', subtitle: 'Ask your data questions', bg: 'bg-sky' },
@@ -57,7 +84,9 @@ export default function HomeView({
 
   async function handleMicClick() {
     if (!state.sarvamConfigured) {
-      setMicNotice('Voice input uses Saaras STT and is disabled in Demo Mode. Add SARVAM_API_KEY in .env, or type your skill below.');
+      setMicNotice(
+        'Voice input uses Saaras STT and is disabled in Demo Mode. Add SARVAM_API_KEY in .env, or type your skill below.'
+      );
       return;
     }
 
@@ -150,7 +179,7 @@ export default function HomeView({
   const coursePct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
 
   return (
-    <div className="w-full max-w-5xl mx-auto px-4 sm:px-6 pt-4 pb-14 space-y-10">
+    <div className="w-full max-w-[1400px] mx-auto px-4 sm:px-8 pt-4 pb-12 space-y-8 overflow-x-clip">
       {/* Returning User Priority Section */}
       {hasCourses && (
         <section aria-label="Continue learning" className="space-y-4">
@@ -258,126 +287,159 @@ export default function HomeView({
         </section>
       )}
 
-      {/* Hero Section (Mockup 1 Source of Truth) */}
-      <section className="text-center space-y-6 pt-2">
-        {hasCourses && (
-          <div className="inline-flex items-center gap-1.5 bg-white/15 text-white px-3.5 py-1 rounded-full text-xs font-bold">
-            <Plus className="w-3.5 h-3.5 text-yellow" />
-            Start a new quest anytime
-          </div>
-        )}
+      {/* Hero Section: Two-column >= 900px, single centered column < 900px */}
+      <section className="space-y-8 pt-1 desk:pt-4">
+        <div className="grid grid-cols-1 desk:grid-cols-12 gap-8 items-center">
+          {/* Left Column: Script Bubbles, Headline, Subtitle, Skill Input */}
+          <div className="desk:col-span-7 text-center desk:text-left space-y-5 min-w-0">
+            {hasCourses && (
+              <div className="inline-flex items-center gap-1.5 bg-white/15 text-white px-3.5 py-1 rounded-full text-xs font-bold">
+                <Plus className="w-3.5 h-3.5 text-yellow" />
+                Start a new quest anytime
+              </div>
+            )}
 
-        {/* Script Bubbles */}
-        <div
-          role="group"
-          aria-label="Choose learning language"
-          className="flex flex-wrap items-center justify-center gap-3 sm:gap-4 pb-2"
-        >
-          {SCRIPT_BUBBLES.map((b) => {
-            const isActive = language === b.code;
-            return (
-              <button
-                key={b.code}
-                type="button"
-                onClick={() => onChangeLanguage(b.code)}
-                aria-pressed={isActive}
-                title={`Learn in ${b.name}`}
-                className={`script-bubble ${b.bg} ${b.tilt} text-ink px-4 sm:px-5 py-2 text-base sm:text-lg font-extrabold cursor-pointer ${
-                  isActive ? 'ring-4 ring-white scale-105' : 'hover:-translate-y-0.5'
-                }`}
-              >
-                {b.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Headline */}
-        <div className="space-y-2.5">
-          <h1 className="text-4xl sm:text-6xl font-extrabold text-white tracking-tight leading-[1.05]">
-            Bolo. Seekho.
-            <br />
-            Level up.
-          </h1>
-          <p className="text-base sm:text-lg font-semibold text-white/95 max-w-md mx-auto">
-            Say what you want to learn, in your own language.
-          </p>
-        </div>
-
-        {/* Centerpiece Pink Voice Mic */}
-        <div className="flex flex-col items-center gap-2.5 pt-1">
-          <div className="p-3 rounded-full bg-white/18 inline-flex items-center justify-center">
-            <button
-              type="button"
-              onClick={handleMicClick}
-              aria-label={
-                micState === 'listening'
-                  ? 'Stop listening'
-                  : micState === 'processing'
-                    ? 'Processing speech'
-                    : 'Speak what you want to learn'
-              }
-              className={`tactile-circle w-22 h-22 sm:w-24 sm:h-24 bg-pink text-ink flex items-center justify-center cursor-pointer ${
-                micState === 'listening' ? 'mic-listening' : ''
-              }`}
+            {/* Script Bubbles */}
+            <div
+              role="group"
+              aria-label="Choose learning language"
+              className="flex flex-wrap items-center justify-center desk:justify-start gap-2.5 sm:gap-3.5 pb-1"
             >
-              {micState === 'processing' ? (
-                <Loader2 className="w-9 h-9 animate-spin" />
-              ) : micState === 'listening' ? (
-                <Square className="w-8 h-8 fill-ink" />
-              ) : (
-                <Mic className="w-9 h-9 stroke-[2.5]" />
-              )}
-            </button>
+              {SCRIPT_BUBBLES.map((b) => {
+                const isActive = language === b.code;
+                return (
+                  <button
+                    key={b.code}
+                    type="button"
+                    onClick={() => onChangeLanguage(b.code)}
+                    aria-pressed={isActive}
+                    title={`Learn in ${b.name}`}
+                    className={`script-bubble ${b.bg} ${b.tilt} text-ink px-3.5 sm:px-5 py-1.5 sm:py-2 text-sm sm:text-lg font-extrabold cursor-pointer ${
+                      isActive ? 'ring-4 ring-white scale-105' : 'hover:-translate-y-0.5'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Larger Headline + Subtitle */}
+            <div className="space-y-3">
+              <h1 className="text-4xl sm:text-6xl desk:text-[64px] xl:text-[74px] font-extrabold text-white tracking-tight leading-[1.02]">
+                Bolo. Seekho.
+                <br />
+                Level up.
+              </h1>
+              <p className="text-base sm:text-xl font-semibold text-white/95 max-w-lg mx-auto desk:mx-0">
+                Say what you want to learn, in your own language.
+              </p>
+            </div>
+
+            {/* Skill Input + Start CTA */}
+            <form
+              onSubmit={handleSubmit}
+              className="max-w-xl mx-auto desk:mx-0 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1"
+            >
+              <input
+                type="text"
+                value={skillQuery}
+                onChange={(e) => setSkillQuery(e.target.value)}
+                placeholder="or type a skill..."
+                aria-label="Type a skill you want to learn"
+                className="tactile-input focus-ink flex-1 min-w-0 px-5 py-3.5 sm:py-4 text-base font-semibold text-ink placeholder:text-muted/70"
+              />
+              <button
+                type="submit"
+                disabled={!skillQuery.trim()}
+                className="tactile-btn tactile-btn-yellow bg-yellow text-ink px-7 py-3.5 sm:py-4 text-base font-extrabold whitespace-nowrap cursor-pointer"
+              >
+                Start my quest
+              </button>
+            </form>
           </div>
 
-          <div className="text-xs font-bold text-white/90 min-h-[1.25rem]">
-            {micState === 'listening' && `Listening... (${recordSeconds}s / 15s) — tap to stop`}
-            {micState === 'processing' && 'Transcribing your voice with Saaras...'}
-            {micState === 'idle' && !state.sarvamConfigured && (
-              <span className="text-yellow">Voice disabled in Demo Mode (add SARVAM_API_KEY)</span>
+          {/* Right Column: Large Central Pink Mic + Surrounding Example Prompt Bubbles */}
+          <div className="desk:col-span-5 flex flex-col items-center justify-center min-w-0">
+            <div className="relative w-full max-w-[520px] desk:min-h-[340px] flex flex-col items-center justify-center gap-4 py-2">
+              {/* Top pair of speech bubbles */}
+              <div className="flex flex-wrap justify-center gap-2.5 w-full desk:contents">
+                {EXAMPLE_VOICE_PROMPTS.slice(0, 2).map((prompt) => (
+                  <div
+                    key={prompt.text}
+                    className={`script-bubble ${prompt.bg} ${prompt.tilt} ${prompt.pos} desk:absolute px-3 sm:px-3.5 py-1.5 sm:py-2 text-xs sm:text-sm font-extrabold text-ink text-center z-20`}
+                  >
+                    {prompt.text}
+                  </div>
+                ))}
+              </div>
+
+              {/* Big Pink Mic */}
+              <div className="p-4 sm:p-5 rounded-full bg-white/18 inline-flex items-center justify-center z-10">
+                <button
+                  type="button"
+                  onClick={handleMicClick}
+                  aria-label={
+                    micState === 'listening'
+                      ? 'Stop listening'
+                      : micState === 'processing'
+                        ? 'Processing speech'
+                        : 'Speak what you want to learn'
+                  }
+                  className={`tactile-circle w-32 h-32 sm:w-36 sm:h-36 desk:w-44 desk:h-44 bg-pink text-ink flex items-center justify-center cursor-pointer ${
+                    micState === 'listening' ? 'mic-listening' : ''
+                  }`}
+                >
+                  {micState === 'processing' ? (
+                    <Loader2 className="w-12 h-12 desk:w-16 desk:h-16 animate-spin" />
+                  ) : micState === 'listening' ? (
+                    <Square className="w-10 h-10 desk:w-14 desk:h-14 fill-ink" />
+                  ) : (
+                    <Mic className="w-12 h-12 desk:w-16 desk:h-16 stroke-[2.4]" />
+                  )}
+                </button>
+              </div>
+
+              {/* Bottom pair of speech bubbles */}
+              <div className="flex flex-wrap justify-center gap-2.5 w-full desk:contents">
+                {EXAMPLE_VOICE_PROMPTS.slice(2, 4).map((prompt) => (
+                  <div
+                    key={prompt.text}
+                    className={`script-bubble ${prompt.bg} ${prompt.tilt} ${prompt.pos} desk:absolute px-3 sm:px-3.5 py-1.5 sm:py-2 text-xs sm:text-sm font-extrabold text-ink text-center z-20`}
+                  >
+                    {prompt.text}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="text-xs sm:text-sm font-bold text-white/95 text-center min-h-[1.25rem] mt-1">
+              {micState === 'listening' && `Listening... (${recordSeconds}s / 15s) — tap to stop`}
+              {micState === 'processing' && 'Transcribing your voice with Saaras...'}
+              {micState === 'idle' && state.sarvamConfigured && 'Tap the mic and speak in any language'}
+              {micState === 'idle' && !state.sarvamConfigured && (
+                <span className="text-yellow">Voice disabled in Demo Mode (add SARVAM_API_KEY)</span>
+              )}
+            </div>
+
+            {micNotice && (
+              <div className="mt-2 max-w-md rounded-2xl bg-surface border-2 border-ink px-4 py-2 text-xs font-bold text-ink shadow-[0_3px_0_#17123A] text-center">
+                {micNotice}
+              </div>
             )}
           </div>
-
-          {micNotice && (
-            <div className="max-w-md rounded-2xl bg-surface border-2 border-ink px-4 py-2 text-xs font-bold text-ink shadow-[0_3px_0_#17123A]">
-              {micNotice}
-            </div>
-          )}
         </div>
 
-        {/* Skill Input + Start CTA */}
-        <form
-          onSubmit={handleSubmit}
-          className="max-w-xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-1"
-        >
-          <input
-            type="text"
-            value={skillQuery}
-            onChange={(e) => setSkillQuery(e.target.value)}
-            placeholder="or type a skill..."
-            aria-label="Type a skill you want to learn"
-            className="tactile-input focus-ink flex-1 px-5 py-3.5 text-base font-semibold text-ink placeholder:text-muted/70"
-          />
-          <button
-            type="submit"
-            disabled={!skillQuery.trim()}
-            className="tactile-btn bg-yellow text-ink px-6 py-3.5 text-base font-extrabold whitespace-nowrap cursor-pointer"
-          >
-            Start my quest
-          </button>
-        </form>
-
-        {/* 4 Skill Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 text-left">
+        {/* 4 Skill Cards Across Full Container Width */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 desk:grid-cols-4 gap-4 text-left">
           {FEATURED_SKILLS.map((item) => (
             <button
               key={item.skill}
               type="button"
               onClick={() => onStartQuest(item.skill)}
-              className={`tactile-btn ${item.bg} text-ink p-5 text-left cursor-pointer flex flex-col justify-between min-h-[104px]`}
+              className={`tactile-btn ${item.bg} text-ink p-5 sm:p-6 text-left cursor-pointer flex flex-col justify-between min-h-[108px]`}
             >
-              <div className="text-xl font-extrabold leading-snug">{item.skill}</div>
+              <div className="text-xl sm:text-2xl font-extrabold leading-snug">{item.skill}</div>
               <div className="text-sm font-semibold text-ink/85 mt-1">{item.subtitle}</div>
             </button>
           ))}
