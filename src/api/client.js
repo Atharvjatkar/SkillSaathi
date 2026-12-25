@@ -1,5 +1,8 @@
 async function request(path, options = {}) {
-  const res = await fetch(`/api${path}`, options);
+  const res = await fetch(`/api${path}`, {
+    credentials: 'same-origin',
+    ...options,
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);

@@ -9,11 +9,10 @@ export class SarvamConfigError extends Error {
 }
 
 export class SarvamApiError extends Error {
-  constructor(message, status = 502, details = null) {
+  constructor(message, status = 502) {
     super(message);
     this.name = 'SarvamApiError';
     this.status = status;
-    this.details = details;
   }
 }
 

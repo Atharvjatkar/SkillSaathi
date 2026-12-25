@@ -8,11 +8,37 @@ fs.mkdirSync(config.dataDir, { recursive: true });
 const dbPath = path.join(config.dataDir, 'skillsaathi.db');
 const db = new DatabaseSync(dbPath);
 
+function tableHasColumn(tableName, columnName) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  return cols.length === 0 || cols.some((c) => c.name === columnName);
+}
+
+// Migrate legacy single-user tables without session_id cleanly so no pre-hardening data leaks across sessions
+const legacyTables = [
+  'courses',
+  'lesson_contents',
+  'lesson_progress',
+  'quiz_attempts',
+  'tutor_messages',
+  'daily_logs',
+];
+if (legacyTables.some((t) => !tableHasColumn(t, 'session_id'))) {
+  db.exec(`
+    DROP TABLE IF EXISTS lesson_contents;
+    DROP TABLE IF EXISTS lesson_progress;
+    DROP TABLE IF EXISTS quiz_attempts;
+    DROP TABLE IF EXISTS tutor_messages;
+    DROP TABLE IF EXISTS daily_logs;
+    DROP TABLE IF EXISTS courses;
+  `);
+}
+
 db.exec(`
   PRAGMA journal_mode = WAL;
 
   CREATE TABLE IF NOT EXISTS courses (
     id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     skill TEXT NOT NULL,
     title TEXT NOT NULL,
     subtitle TEXT NOT NULL,
@@ -25,16 +51,20 @@ db.exec(`
     is_demo INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_courses_session ON courses(session_id, created_at);
 
   CREATE TABLE IF NOT EXISTS lesson_contents (
     lesson_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     course_id TEXT NOT NULL,
     content_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_lesson_contents_session ON lesson_contents(session_id, course_id);
 
   CREATE TABLE IF NOT EXISTS lesson_progress (
     lesson_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     course_id TEXT NOT NULL,
     completed INTEGER NOT NULL DEFAULT 0,
     completed_at TEXT,
@@ -42,9 +72,11 @@ db.exec(`
     exercise_feedback TEXT,
     knowledge_score INTEGER
   );
+  CREATE INDEX IF NOT EXISTS idx_lesson_progress_session ON lesson_progress(session_id, course_id);
 
   CREATE TABLE IF NOT EXISTS quiz_attempts (
     id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     course_id TEXT NOT NULL,
     title TEXT NOT NULL,
     questions_json TEXT NOT NULL,
@@ -55,9 +87,11 @@ db.exec(`
     language TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_quiz_attempts_session ON quiz_attempts(session_id, created_at);
 
   CREATE TABLE IF NOT EXISTS tutor_messages (
     id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
     course_id TEXT NOT NULL,
     lesson_id TEXT,
     role TEXT NOT NULL,
@@ -66,12 +100,15 @@ db.exec(`
     is_demo INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_tutor_messages_session ON tutor_messages(session_id, course_id, created_at);
 
   CREATE TABLE IF NOT EXISTS daily_logs (
-    date TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    date TEXT NOT NULL,
     minutes_studied INTEGER NOT NULL DEFAULT 0,
     lessons_completed INTEGER NOT NULL DEFAULT 0,
-    quizzes_taken INTEGER NOT NULL DEFAULT 0
+    quizzes_taken INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, date)
   );
 `);
 
@@ -80,37 +117,41 @@ function todayIsoDate() {
 }
 
 export function uid(prefix = 'id') {
-  return `${prefix}_${crypto.randomUUID().slice(0, 8)}`;
+  return `${prefix}_${crypto.randomUUID().slice(0, 12)}`;
 }
 
 export function normalizeModules(courseId, rawModules) {
   return (rawModules || []).map((mod, mIdx) => {
-    const modId = mod.id || `${courseId}_m${mIdx + 1}`;
+    const modId = `${courseId}_m${mIdx + 1}`;
     const lessons = (mod.lessons || []).map((lesson, lIdx) => ({
-      id: lesson.id || `${modId}_l${lIdx + 1}`,
-      title: lesson.title || `Lesson ${lIdx + 1}`,
-      summary: lesson.summary || '',
-      durationMinutes: Number(lesson.durationMinutes) || 15,
+      id: `${modId}_l${lIdx + 1}`,
+      title: String(lesson.title || `Lesson ${lIdx + 1}`).slice(0, 160),
+      summary: String(lesson.summary || '').slice(0, 400),
+      durationMinutes: Math.min(120, Math.max(5, Number(lesson.durationMinutes) || 15)),
     }));
     return {
       id: modId,
-      title: mod.title || `Module ${mIdx + 1}`,
-      milestone: mod.milestone || '',
+      title: String(mod.title || `Module ${mIdx + 1}`).slice(0, 160),
+      milestone: String(mod.milestone || '').slice(0, 300),
       lessons,
     };
   });
 }
 
-export function createCourse({ skill, title, subtitle, level, goal, dailyMinutes, language, estimatedWeeks, modules, isDemo }) {
+export function createCourse(
+  sessionId,
+  { skill, title, subtitle, level, goal, dailyMinutes, language, estimatedWeeks, modules, isDemo }
+) {
   const id = uid('course');
   const normalizedModules = normalizeModules(id, modules);
   const createdAt = new Date().toISOString();
 
   db.prepare(
-    `INSERT INTO courses (id, skill, title, subtitle, level, goal, daily_minutes, language, estimated_weeks, modules_json, is_demo, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO courses (id, session_id, skill, title, subtitle, level, goal, daily_minutes, language, estimated_weeks, modules_json, is_demo, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
+    sessionId,
     skill,
     title,
     subtitle,
@@ -124,11 +165,13 @@ export function createCourse({ skill, title, subtitle, level, goal, dailyMinutes
     createdAt
   );
 
-  return getCourseById(id);
+  return getCourseById(sessionId, id);
 }
 
-export function getCourseById(courseId) {
-  const row = db.prepare(`SELECT * FROM courses WHERE id = ?`).get(courseId);
+export function getCourseById(sessionId, courseId) {
+  const row = db
+    .prepare(`SELECT * FROM courses WHERE id = ? AND session_id = ?`)
+    .get(courseId, sessionId);
   if (!row) return null;
   return {
     id: row.id,
@@ -146,12 +189,16 @@ export function getCourseById(courseId) {
   };
 }
 
-export function deleteCourse(courseId) {
-  db.prepare(`DELETE FROM lesson_contents WHERE course_id = ?`).run(courseId);
-  db.prepare(`DELETE FROM lesson_progress WHERE course_id = ?`).run(courseId);
-  db.prepare(`DELETE FROM quiz_attempts WHERE course_id = ?`).run(courseId);
-  db.prepare(`DELETE FROM tutor_messages WHERE course_id = ?`).run(courseId);
-  db.prepare(`DELETE FROM courses WHERE id = ?`).run(courseId);
+export function deleteCourse(sessionId, courseId) {
+  const existing = getCourseById(sessionId, courseId);
+  if (!existing) return false;
+
+  db.prepare(`DELETE FROM lesson_contents WHERE course_id = ? AND session_id = ?`).run(courseId, sessionId);
+  db.prepare(`DELETE FROM lesson_progress WHERE course_id = ? AND session_id = ?`).run(courseId, sessionId);
+  db.prepare(`DELETE FROM quiz_attempts WHERE course_id = ? AND session_id = ?`).run(courseId, sessionId);
+  db.prepare(`DELETE FROM tutor_messages WHERE course_id = ? AND session_id = ?`).run(courseId, sessionId);
+  const res = db.prepare(`DELETE FROM courses WHERE id = ? AND session_id = ?`).run(courseId, sessionId);
+  return res.changes > 0;
 }
 
 export function findLessonInCourse(course, lessonId) {
@@ -162,85 +209,112 @@ export function findLessonInCourse(course, lessonId) {
   return null;
 }
 
-export function getLessonContent(lessonId) {
-  const row = db.prepare(`SELECT * FROM lesson_contents WHERE lesson_id = ?`).get(lessonId);
+export function getLessonContent(sessionId, lessonId) {
+  const row = db
+    .prepare(`SELECT content_json FROM lesson_contents WHERE lesson_id = ? AND session_id = ?`)
+    .get(lessonId, sessionId);
   return row ? JSON.parse(row.content_json) : null;
 }
 
-export function saveLessonContent(courseId, lessonId, content) {
+export function saveLessonContent(sessionId, courseId, lessonId, content) {
   db.prepare(
-    `INSERT INTO lesson_contents (lesson_id, course_id, content_json, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(lesson_id) DO UPDATE SET content_json = excluded.content_json, updated_at = excluded.updated_at`
-  ).run(lessonId, courseId, JSON.stringify(content), new Date().toISOString());
+    `INSERT INTO lesson_contents (lesson_id, session_id, course_id, content_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(lesson_id) DO UPDATE SET content_json = excluded.content_json, updated_at = excluded.updated_at
+     WHERE lesson_contents.session_id = excluded.session_id`
+  ).run(lessonId, sessionId, courseId, JSON.stringify(content), new Date().toISOString());
 }
 
-export function recordDailyActivity({ minutes = 0, lessonsCompleted = 0, quizzesTaken = 0 }) {
+export function recordDailyActivity(sessionId, { minutes = 0, lessonsCompleted = 0, quizzesTaken = 0 }) {
   const today = todayIsoDate();
   db.prepare(
-    `INSERT INTO daily_logs (date, minutes_studied, lessons_completed, quizzes_taken)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(date) DO UPDATE SET
+    `INSERT INTO daily_logs (session_id, date, minutes_studied, lessons_completed, quizzes_taken)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(session_id, date) DO UPDATE SET
        minutes_studied = daily_logs.minutes_studied + excluded.minutes_studied,
        lessons_completed = daily_logs.lessons_completed + excluded.lessons_completed,
        quizzes_taken = daily_logs.quizzes_taken + excluded.quizzes_taken`
-  ).run(today, minutes, lessonsCompleted, quizzesTaken);
+  ).run(sessionId, today, minutes, lessonsCompleted, quizzesTaken);
 }
 
-export function markLessonComplete(courseId, lessonId, durationMinutes = 15, knowledgeScore = null) {
-  const existing = db.prepare(`SELECT completed FROM lesson_progress WHERE lesson_id = ?`).get(lessonId);
+export function markLessonComplete(sessionId, courseId, lessonId, durationMinutes = 15, knowledgeScore = null) {
+  const existing = db
+    .prepare(`SELECT completed FROM lesson_progress WHERE lesson_id = ? AND session_id = ?`)
+    .get(lessonId, sessionId);
   const alreadyDone = Boolean(existing?.completed);
 
   db.prepare(
-    `INSERT INTO lesson_progress (lesson_id, course_id, completed, completed_at, knowledge_score)
-     VALUES (?, ?, 1, ?, ?)
+    `INSERT INTO lesson_progress (lesson_id, session_id, course_id, completed, completed_at, knowledge_score)
+     VALUES (?, ?, ?, 1, ?, ?)
      ON CONFLICT(lesson_id) DO UPDATE SET
        completed = 1,
        completed_at = COALESCE(lesson_progress.completed_at, excluded.completed_at),
-       knowledge_score = COALESCE(excluded.knowledge_score, lesson_progress.knowledge_score)`
-  ).run(lessonId, courseId, new Date().toISOString(), knowledgeScore);
+       knowledge_score = COALESCE(excluded.knowledge_score, lesson_progress.knowledge_score)
+     WHERE lesson_progress.session_id = excluded.session_id`
+  ).run(lessonId, sessionId, courseId, new Date().toISOString(), knowledgeScore);
 
   if (!alreadyDone) {
-    recordDailyActivity({ minutes: durationMinutes, lessonsCompleted: 1 });
+    recordDailyActivity(sessionId, { minutes: durationMinutes, lessonsCompleted: 1 });
   }
 }
 
-export function saveExerciseFeedback(courseId, lessonId, submission, feedback) {
+export function saveExerciseFeedback(sessionId, courseId, lessonId, submission, feedback) {
   db.prepare(
-    `INSERT INTO lesson_progress (lesson_id, course_id, completed, exercise_submission, exercise_feedback)
-     VALUES (?, ?, 0, ?, ?)
+    `INSERT INTO lesson_progress (lesson_id, session_id, course_id, completed, exercise_submission, exercise_feedback)
+     VALUES (?, ?, ?, 0, ?, ?)
      ON CONFLICT(lesson_id) DO UPDATE SET
        exercise_submission = excluded.exercise_submission,
-       exercise_feedback = excluded.exercise_feedback`
-  ).run(lessonId, courseId, submission, feedback);
+       exercise_feedback = excluded.exercise_feedback
+     WHERE lesson_progress.session_id = excluded.session_id`
+  ).run(lessonId, sessionId, courseId, submission, feedback);
 }
 
-export function saveQuizAttempt({ courseId, title, questions, answers, score, total, percentage, language }) {
+export function saveQuizAttempt(
+  sessionId,
+  { courseId, title, questions, answers, score, total, percentage, language }
+) {
   const id = uid('quiz');
   const createdAt = new Date().toISOString();
   db.prepare(
-    `INSERT INTO quiz_attempts (id, course_id, title, questions_json, answers_json, score, total, percentage, language, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, courseId, title, JSON.stringify(questions), JSON.stringify(answers), score, total, percentage, language, createdAt);
+    `INSERT INTO quiz_attempts (id, session_id, course_id, title, questions_json, answers_json, score, total, percentage, language, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    sessionId,
+    courseId,
+    title,
+    JSON.stringify(questions),
+    JSON.stringify(answers),
+    score,
+    total,
+    percentage,
+    language,
+    createdAt
+  );
 
-  recordDailyActivity({ minutes: 5, quizzesTaken: 1 });
+  recordDailyActivity(sessionId, { minutes: 5, quizzesTaken: 1 });
   return { id, courseId, title, questions, answers, score, total, percentage, language, createdAt };
 }
 
-export function addTutorMessage({ courseId, lessonId = null, role, content, language, isDemo = false }) {
+export function addTutorMessage(
+  sessionId,
+  { courseId, lessonId = null, role, content, language, isDemo = false }
+) {
   const id = uid('msg');
   const createdAt = new Date().toISOString();
   db.prepare(
-    `INSERT INTO tutor_messages (id, course_id, lesson_id, role, content, language, is_demo, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, courseId, lessonId, role, content, language, isDemo ? 1 : 0, createdAt);
+    `INSERT INTO tutor_messages (id, session_id, course_id, lesson_id, role, content, language, is_demo, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, sessionId, courseId, lessonId, role, content, language, isDemo ? 1 : 0, createdAt);
   return { id, courseId, lessonId, role, content, language, isDemo: Boolean(isDemo), createdAt };
 }
 
-export function getTutorMessages(courseId, limit = 30) {
+export function getTutorMessages(sessionId, courseId, limit = 30) {
   return db
-    .prepare(`SELECT * FROM tutor_messages WHERE course_id = ? ORDER BY created_at ASC LIMIT ?`)
-    .all(courseId, limit)
+    .prepare(
+      `SELECT * FROM tutor_messages WHERE session_id = ? AND course_id = ? ORDER BY created_at ASC LIMIT ?`
+    )
+    .all(sessionId, courseId, limit)
     .map((row) => ({
       id: row.id,
       courseId: row.course_id,
@@ -256,7 +330,9 @@ export function getTutorMessages(courseId, limit = 30) {
 function calculateStreak(dailyLogs) {
   if (!dailyLogs.length) return 0;
   const activeDates = new Set(
-    dailyLogs.filter((d) => d.minutes_studied > 0 || d.lessons_completed > 0 || d.quizzes_taken > 0).map((d) => d.date)
+    dailyLogs
+      .filter((d) => d.minutes_studied > 0 || d.lessons_completed > 0 || d.quizzes_taken > 0)
+      .map((d) => d.date)
   );
   let streak = 0;
   const cursor = new Date();
@@ -275,10 +351,10 @@ function calculateStreak(dailyLogs) {
   return streak;
 }
 
-export function getAppState() {
+export function getAppState(sessionId) {
   const courses = db
-    .prepare(`SELECT * FROM courses ORDER BY created_at DESC`)
-    .all()
+    .prepare(`SELECT * FROM courses WHERE session_id = ? ORDER BY created_at DESC`)
+    .all(sessionId)
     .map((row) => ({
       id: row.id,
       skill: row.skill,
@@ -294,7 +370,9 @@ export function getAppState() {
       createdAt: row.created_at,
     }));
 
-  const progressRows = db.prepare(`SELECT * FROM lesson_progress`).all();
+  const progressRows = db
+    .prepare(`SELECT * FROM lesson_progress WHERE session_id = ?`)
+    .all(sessionId);
   const lessonProgress = {};
   for (const row of progressRows) {
     lessonProgress[row.lesson_id] = {
@@ -308,15 +386,17 @@ export function getAppState() {
     };
   }
 
-  const contentRows = db.prepare(`SELECT lesson_id, content_json FROM lesson_contents`).all();
+  const contentRows = db
+    .prepare(`SELECT lesson_id, content_json FROM lesson_contents WHERE session_id = ?`)
+    .all(sessionId);
   const lessonContents = {};
   for (const row of contentRows) {
     lessonContents[row.lesson_id] = JSON.parse(row.content_json);
   }
 
   const quizAttempts = db
-    .prepare(`SELECT * FROM quiz_attempts ORDER BY created_at DESC LIMIT 30`)
-    .all()
+    .prepare(`SELECT * FROM quiz_attempts WHERE session_id = ? ORDER BY created_at DESC LIMIT 30`)
+    .all(sessionId)
     .map((row) => ({
       id: row.id,
       courseId: row.course_id,
@@ -330,7 +410,9 @@ export function getAppState() {
       createdAt: row.created_at,
     }));
 
-  const tutorRows = db.prepare(`SELECT * FROM tutor_messages ORDER BY created_at ASC`).all();
+  const tutorRows = db
+    .prepare(`SELECT * FROM tutor_messages WHERE session_id = ? ORDER BY created_at ASC`)
+    .all(sessionId);
   const tutorByCourse = {};
   for (const row of tutorRows) {
     if (!tutorByCourse[row.course_id]) tutorByCourse[row.course_id] = [];
@@ -346,7 +428,9 @@ export function getAppState() {
     });
   }
 
-  const dailyLogs = db.prepare(`SELECT * FROM daily_logs ORDER BY date DESC LIMIT 30`).all();
+  const dailyLogs = db
+    .prepare(`SELECT * FROM daily_logs WHERE session_id = ? ORDER BY date DESC LIMIT 30`)
+    .all(sessionId);
   const todayStr = todayIsoDate();
   const todayLog = dailyLogs.find((d) => d.date === todayStr) || {
     date: todayStr,

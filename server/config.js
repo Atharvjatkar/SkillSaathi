@@ -1,17 +1,51 @@
 import dotenv from 'dotenv';
+import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
+const dataDir = path.join(__dirname, 'data');
 
 dotenv.config({ path: path.join(rootDir, '.env') });
 
+fs.mkdirSync(dataDir, { recursive: true });
+
+function loadOrCreateSessionSecret() {
+  const fromEnv = (process.env.SESSION_SECRET || '').trim();
+  if (fromEnv.length >= 32) return fromEnv;
+
+  const secretFile = path.join(dataDir, '.session_secret');
+  if (fs.existsSync(secretFile)) {
+    const saved = fs.readFileSync(secretFile, 'utf8').trim();
+    if (saved.length >= 32) return saved;
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+  return generated;
+}
+
+const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 export const config = {
   port: Number(process.env.PORT) || 3001,
+  isProduction: process.env.NODE_ENV === 'production',
   rootDir,
-  dataDir: path.join(__dirname, 'data'),
+  dataDir,
   sarvamApiKey: (process.env.SARVAM_API_KEY || '').trim(),
+  sessionSecret: loadOrCreateSessionSecret(),
+  allowedOrigins: new Set([
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:3001',
+    'http://127.0.0.1:3001',
+    ...extraOrigins,
+  ]),
   sarvamBaseUrl: 'https://api.sarvam.ai',
   models: {
     curriculum: 'sarvam-105b',
@@ -34,6 +68,10 @@ export const SUPPORTED_LANGUAGES = [
   { code: 'ml-IN', name: 'Malayalam', nativeName: 'മലയാളം', defaultSpeaker: 'shubh_enhi_companion' },
   { code: 'od-IN', name: 'Odia', nativeName: 'ଓଡ଼ିଆ', defaultSpeaker: 'shubh_enhi_companion' },
 ];
+
+export function isSupportedLanguage(code) {
+  return SUPPORTED_LANGUAGES.some((l) => l.code === code);
+}
 
 export function getLanguageMeta(code) {
   return SUPPORTED_LANGUAGES.find((l) => l.code === code) || SUPPORTED_LANGUAGES[0];

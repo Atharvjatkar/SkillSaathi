@@ -1,11 +1,17 @@
 import express from 'express';
 import multer from 'multer';
-import { config, getLanguageMeta, isSarvamConfigured, SUPPORTED_LANGUAGES } from '../config.js';
+import {
+  config,
+  getLanguageMeta,
+  isSarvamConfigured,
+  isSupportedLanguage,
+  SUPPORTED_LANGUAGES,
+} from '../config.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
   extractJson,
   generateChatCompletion,
   SarvamApiError,
-  SarvamConfigError,
   synthesizeSpeech,
   transcribeAudio,
 } from '../services/sarvam.js';
@@ -18,18 +24,129 @@ import {
 import * as store from '../db/store.js';
 
 const router = express.Router();
+
+const ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+const ALLOWED_LEVELS = new Set(['Beginner', 'Intermediate', 'Advanced']);
+const ALLOWED_STT_MODES = new Set(['transcribe', 'translate', 'verbatim', 'translit', 'codemix']);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/mp3',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/opus',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/flac',
+  'video/webm',
+]);
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter(_req, file, cb) {
+    const baseMime = String(file.mimetype || '').split(';')[0].trim().toLowerCase();
+    if (ALLOWED_AUDIO_MIMES.has(baseMime)) {
+      return cb(null, true);
+    }
+    const err = new Error('Unsupported audio format.');
+    err.status = 400;
+    err.name = 'InvalidAudioType';
+    return cb(err);
+  },
 });
 
-function handleApiError(res, err) {
-  console.error('[API Error]', err);
-  const status = err.status || 500;
-  res.status(status).json({
-    error: err.message || 'Unexpected server error',
-    code: err.name || 'InternalError',
+function handleUpload(req, res, next) {
+  upload.single('audio')(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({
+        error: 'Audio recording exceeds the 5 MB limit.',
+        code: 'PayloadTooLarge',
+      });
+    }
+    return res.status(err.status || 400).json({
+      error: err.message || 'Invalid audio upload.',
+      code: err.name || 'BadRequest',
+    });
   });
+}
+
+// Endpoint-specific AI rate limiters
+const courseGenLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 6,
+  maxPerIp: 12,
+  name: 'courses_generate',
+});
+const lessonGenLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 12,
+  maxPerIp: 24,
+  name: 'lesson_generate',
+});
+const exerciseLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 15,
+  maxPerIp: 30,
+  name: 'exercise_check',
+});
+const tutorLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 20,
+  maxPerIp: 40,
+  name: 'tutor_chat',
+});
+const quizGenLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 10,
+  maxPerIp: 20,
+  name: 'quiz_generate',
+});
+const sttLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 15,
+  maxPerIp: 30,
+  name: 'voice_stt',
+});
+const ttsLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 20,
+  maxPerIp: 40,
+  name: 'voice_tts',
+});
+
+function sanitizeLogMessage(msg) {
+  return String(msg || '').replace(/sk_[a-zA-Z0-9_-]+/g, '[REDACTED_KEY]');
+}
+
+function handleApiError(res, err) {
+  const safeMsg = sanitizeLogMessage(err?.message);
+  console.error(`[API Error] ${err?.name || 'Error'} (${err?.status || 500}): ${safeMsg}`);
+
+  const status = err?.status || 500;
+  if (status >= 500) {
+    const isUpstream = err?.name === 'SarvamApiError';
+    return res.status(isUpstream ? 502 : 500).json({
+      error: isUpstream
+        ? 'Sarvam AI service is temporarily unavailable. Please try again.'
+        : 'An unexpected server error occurred.',
+      code: isUpstream ? 'UpstreamUnavailable' : 'InternalError',
+    });
+  }
+
+  return res.status(status).json({
+    error: err?.message || 'Invalid request.',
+    code: err?.name || 'BadRequest',
+  });
+}
+
+function isValidId(id) {
+  return typeof id === 'string' && ID_RE.test(id);
 }
 
 router.get('/health', (_req, res) => {
@@ -42,10 +159,10 @@ router.get('/health', (_req, res) => {
   });
 });
 
-router.get('/state', (_req, res) => {
+router.get('/state', (req, res) => {
   try {
     res.json({
-      ...store.getAppState(),
+      ...store.getAppState(req.sessionId),
       sarvamConfigured: isSarvamConfigured(),
       languages: SUPPORTED_LANGUAGES,
     });
@@ -54,20 +171,26 @@ router.get('/state', (_req, res) => {
   }
 });
 
-router.post('/courses/generate', async (req, res) => {
+router.post('/courses/generate', courseGenLimiter, async (req, res) => {
   try {
     const { skill, level = 'Beginner', goal, dailyMinutes = 30, language = 'en-IN' } = req.body || {};
 
-    if (!skill || typeof skill !== 'string' || skill.trim().length < 2) {
-      return res.status(400).json({ error: 'Please specify a valid skill to learn.' });
+    if (!skill || typeof skill !== 'string' || skill.trim().length < 2 || skill.trim().length > 80) {
+      return res.status(400).json({ error: 'Skill must be between 2 and 80 characters.' });
     }
-    if (!goal || typeof goal !== 'string' || goal.trim().length < 3) {
-      return res.status(400).json({ error: 'Please share a short learning goal.' });
+    if (!goal || typeof goal !== 'string' || goal.trim().length < 3 || goal.trim().length > 240) {
+      return res.status(400).json({ error: 'Learning goal must be between 3 and 240 characters.' });
+    }
+    if (!ALLOWED_LEVELS.has(level)) {
+      return res.status(400).json({ error: 'Level must be Beginner, Intermediate, or Advanced.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
     }
 
     const cleanSkill = skill.trim();
     const cleanGoal = goal.trim();
-    const safeMinutes = Math.min(180, Math.max(10, Number(dailyMinutes) || 30));
+    const safeMinutes = Math.min(180, Math.max(10, Math.round(Number(dailyMinutes) || 30)));
     const langMeta = getLanguageMeta(language);
 
     let generated;
@@ -126,15 +249,15 @@ Preferred Language: ${langMeta.name} (${langMeta.code})`;
       generated = { ...parsed, isDemo: false };
     }
 
-    const course = store.createCourse({
+    const course = store.createCourse(req.sessionId, {
       skill: cleanSkill,
-      title: generated.title || `${cleanSkill} Learning Path`,
-      subtitle: generated.subtitle || `Personalised ${level} roadmap for ${cleanGoal}`,
+      title: String(generated.title || `${cleanSkill} Learning Path`).slice(0, 160),
+      subtitle: String(generated.subtitle || `Personalised ${level} roadmap for ${cleanGoal}`).slice(0, 300),
       level,
       goal: cleanGoal,
       dailyMinutes: safeMinutes,
       language: langMeta.code,
-      estimatedWeeks: generated.estimatedWeeks || 3,
+      estimatedWeeks: Math.min(24, Math.max(1, Number(generated.estimatedWeeks) || 3)),
       modules: generated.modules,
       isDemo: generated.isDemo,
     });
@@ -147,25 +270,40 @@ Preferred Language: ${langMeta.name} (${langMeta.code})`;
 
 router.delete('/courses/:courseId', (req, res) => {
   try {
-    store.deleteCourse(req.params.courseId);
+    const { courseId } = req.params;
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Invalid course ID.' });
+    }
+    const deleted = store.deleteCourse(req.sessionId, courseId);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Course not found.' });
+    }
     res.json({ ok: true });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-router.post('/courses/:courseId/lessons/:lessonId/generate', async (req, res) => {
+router.post('/courses/:courseId/lessons/:lessonId/generate', lessonGenLimiter, async (req, res) => {
   try {
     const { courseId, lessonId } = req.params;
+    if (!isValidId(courseId) || !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Invalid course or lesson ID.' });
+    }
+
     const { force = false, language } = req.body || {};
-    const course = store.getCourseById(courseId);
-    if (!course) return res.status(404).json({ error: 'Course not found' });
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
 
     const found = store.findLessonInCourse(course, lessonId);
-    if (!found) return res.status(404).json({ error: 'Lesson not found' });
+    if (!found) return res.status(404).json({ error: 'Lesson not found.' });
 
-    const existing = store.getLessonContent(lessonId);
     const targetLang = language || course.language;
+    if (!isSupportedLanguage(targetLang)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const existing = store.getLessonContent(req.sessionId, lessonId);
     if (existing && !force && existing.language === targetLang) {
       return res.json({ content: existing, cached: true });
     }
@@ -227,7 +365,7 @@ Language: ${langMeta.name} (${langMeta.code})`;
     }
 
     const enriched = { ...content, language: langMeta.code };
-    store.saveLessonContent(courseId, lessonId, enriched);
+    store.saveLessonContent(req.sessionId, courseId, lessonId, enriched);
     res.json({ content: enriched, cached: false });
   } catch (err) {
     handleApiError(res, err);
@@ -238,27 +376,56 @@ router.post('/lessons/:lessonId/complete', (req, res) => {
   try {
     const { lessonId } = req.params;
     const { courseId, durationMinutes = 15, knowledgeScore = null } = req.body || {};
-    if (!courseId) return res.status(400).json({ error: 'courseId is required' });
+    if (!isValidId(courseId) || !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Valid courseId and lessonId are required.' });
+    }
 
-    store.markLessonComplete(courseId, lessonId, Number(durationMinutes) || 15, knowledgeScore);
-    res.json({ ok: true, state: store.getAppState() });
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
+
+    const found = store.findLessonInCourse(course, lessonId);
+    if (!found) return res.status(404).json({ error: 'Lesson not found.' });
+
+    const safeDuration = Math.min(180, Math.max(1, Math.round(Number(durationMinutes) || 15)));
+    const safeScore =
+      knowledgeScore === null || knowledgeScore === undefined
+        ? null
+        : Math.min(100, Math.max(0, Math.round(Number(knowledgeScore) || 0)));
+
+    store.markLessonComplete(req.sessionId, courseId, lessonId, safeDuration, safeScore);
+    res.json({ ok: true, state: store.getAppState(req.sessionId) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-router.post('/lessons/:lessonId/exercise/check', async (req, res) => {
+router.post('/lessons/:lessonId/exercise/check', exerciseLimiter, async (req, res) => {
   try {
     const { lessonId } = req.params;
     const { courseId, submission, language = 'en-IN' } = req.body || {};
-    if (!courseId || !submission || !submission.trim()) {
-      return res.status(400).json({ error: 'Please write an exercise attempt before checking.' });
+    if (!isValidId(courseId) || !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Valid courseId and lessonId are required.' });
+    }
+    if (
+      !submission ||
+      typeof submission !== 'string' ||
+      !submission.trim() ||
+      submission.trim().length > 4000
+    ) {
+      return res
+        .status(400)
+        .json({ error: 'Exercise submission must be between 1 and 4,000 characters.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
     }
 
-    const course = store.getCourseById(courseId);
-    if (!course) return res.status(404).json({ error: 'Course not found' });
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
     const found = store.findLessonInCourse(course, lessonId);
-    const lessonContent = store.getLessonContent(lessonId);
+    if (!found) return res.status(404).json({ error: 'Lesson not found.' });
+
+    const lessonContent = store.getLessonContent(req.sessionId, lessonId);
     const langMeta = getLanguageMeta(language);
 
     let feedback;
@@ -266,7 +433,7 @@ router.post('/lessons/:lessonId/exercise/check', async (req, res) => {
 
     if (!isSarvamConfigured()) {
       isDemo = true;
-      feedback = `[Demo Mode] Nice effort! You addressed "${found?.lesson?.title || 'the exercise'}". To improve further, verify your edge cases and test one concrete example against "${course.goal}". (Add SARVAM_API_KEY in .env for live AI grading.)`;
+      feedback = `[Demo Mode] Nice effort! You addressed "${found.lesson.title}". To improve further, verify your edge cases and test one concrete example against "${course.goal}". (Add SARVAM_API_KEY in .env for live AI grading.)`;
     } else {
       const completion = await generateChatCompletion({
         model: config.models.tutor,
@@ -279,36 +446,49 @@ router.post('/lessons/:lessonId/exercise/check', async (req, res) => {
           },
           {
             role: 'user',
-            content: `Lesson: ${found?.lesson?.title}\nExercise Prompt: ${lessonContent?.exercise?.prompt || ''}\nLearner Attempt:\n${submission.trim()}`,
+            content: `Lesson: ${found.lesson.title}\nExercise Prompt: ${lessonContent?.exercise?.prompt || ''}\nLearner Attempt:\n${submission.trim()}`,
           },
         ],
       });
       feedback = completion.content;
     }
 
-    store.saveExerciseFeedback(courseId, lessonId, submission.trim(), feedback);
+    store.saveExerciseFeedback(req.sessionId, courseId, lessonId, submission.trim(), feedback);
     res.json({ feedback, isDemo });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-router.post('/tutor/chat', async (req, res) => {
+router.post('/tutor/chat', tutorLimiter, async (req, res) => {
   try {
     const { courseId, lessonId = null, message, language = 'en-IN' } = req.body || {};
-    if (!courseId || !message || !message.trim()) {
-      return res.status(400).json({ error: 'courseId and message are required.' });
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Valid courseId is required.' });
+    }
+    if (lessonId !== null && !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Invalid lessonId.' });
+    }
+    if (!message || typeof message !== 'string' || !message.trim() || message.trim().length > 1500) {
+      return res.status(400).json({ error: 'Message must be between 1 and 1,500 characters.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
     }
 
-    const course = store.getCourseById(courseId);
-    if (!course) return res.status(404).json({ error: 'Course not found' });
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
 
     const found = lessonId ? store.findLessonInCourse(course, lessonId) : null;
+    if (lessonId && !found) {
+      return res.status(404).json({ error: 'Lesson not found in this course.' });
+    }
+
     const langMeta = getLanguageMeta(language);
     const cleanMsg = message.trim();
 
-    const history = store.getTutorMessages(courseId, 12);
-    const userMsg = store.addTutorMessage({
+    const history = store.getTutorMessages(req.sessionId, courseId, 12);
+    const userMsg = store.addTutorMessage(req.sessionId, {
       courseId,
       lessonId,
       role: 'user',
@@ -338,7 +518,10 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explana
 
       const chatMessages = [
         { role: 'system', content: systemPrompt },
-        ...history.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
+        ...history.map((m) => ({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: m.content,
+        })),
         { role: 'user', content: cleanMsg },
       ];
 
@@ -351,7 +534,7 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explana
       replyText = completion.content;
     }
 
-    const assistantMsg = store.addTutorMessage({
+    const assistantMsg = store.addTutorMessage(req.sessionId, {
       courseId,
       lessonId,
       role: 'assistant',
@@ -360,26 +543,37 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explana
       isDemo,
     });
 
-    store.recordDailyActivity({ minutes: 2 });
+    store.recordDailyActivity(req.sessionId, { minutes: 2 });
     res.json({ userMessage: userMsg, assistantMessage: assistantMsg, model: usedModel, isDemo });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-router.post('/quiz/generate', async (req, res) => {
+router.post('/quiz/generate', quizGenLimiter, async (req, res) => {
   try {
     const { courseId, lessonIds = [], language = 'en-IN', numQuestions = 4 } = req.body || {};
-    const course = store.getCourseById(courseId);
-    if (!course) return res.status(404).json({ error: 'Course not found' });
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Valid courseId is required.' });
+    }
+    if (!Array.isArray(lessonIds) || lessonIds.length > 20) {
+      return res.status(400).json({ error: 'Invalid lessonIds selection.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
 
     const allLessons = course.modules.flatMap((m) => m.lessons);
-    const selectedLessons = lessonIds.length
-      ? allLessons.filter((l) => lessonIds.includes(l.id))
+    const validIds = new Set(lessonIds.filter((id) => isValidId(id)));
+    const selectedLessons = validIds.size
+      ? allLessons.filter((l) => validIds.has(l.id))
       : allLessons.slice(0, 3);
 
     const langMeta = getLanguageMeta(language);
-    const count = Math.min(6, Math.max(3, Number(numQuestions) || 4));
+    const count = Math.min(6, Math.max(3, Math.round(Number(numQuestions) || 4)));
 
     let quiz;
     if (!isSarvamConfigured()) {
@@ -424,13 +618,22 @@ Write in ${langMeta.name} (${langMeta.nativeName}), matching ${course.level} dif
 router.post('/quiz/submit', (req, res) => {
   try {
     const { courseId, title, questions, answers, language = 'en-IN' } = req.body || {};
-    if (!courseId || !Array.isArray(questions) || !Array.isArray(answers)) {
-      return res.status(400).json({ error: 'Invalid quiz submission payload' });
+    if (!isValidId(courseId) || !Array.isArray(questions) || !Array.isArray(answers)) {
+      return res.status(400).json({ error: 'Invalid quiz submission payload.' });
     }
+    if (questions.length === 0 || questions.length > 20 || answers.length !== questions.length) {
+      return res.status(400).json({ error: 'Questions and answers counts must match (1–20).' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
 
     let score = 0;
     const review = questions.map((q, idx) => {
-      const selected = answers[idx];
+      const selected = Number.isInteger(answers[idx]) ? answers[idx] : -1;
       const isCorrect = selected === q.correctIndex;
       if (isCorrect) score += 1;
       return { ...q, selectedIndex: selected, isCorrect };
@@ -439,9 +642,9 @@ router.post('/quiz/submit', (req, res) => {
     const total = questions.length;
     const percentage = total > 0 ? Math.round((score / total) * 100) : 0;
 
-    const attempt = store.saveQuizAttempt({
+    const attempt = store.saveQuizAttempt(req.sessionId, {
       courseId,
-      title: title || 'Checkpoint Quiz',
+      title: String(title || 'Checkpoint Quiz').slice(0, 120),
       questions,
       answers,
       score,
@@ -450,19 +653,26 @@ router.post('/quiz/submit', (req, res) => {
       language,
     });
 
-    res.json({ attempt, review, state: store.getAppState() });
+    res.json({ attempt, review, state: store.getAppState(req.sessionId) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-router.post('/voice/stt', upload.single('audio'), async (req, res) => {
+router.post('/voice/stt', sttLimiter, handleUpload, async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Audio file is required.' });
+    if (!req.file || req.file.size < 100) {
+      return res.status(400).json({ error: 'Valid audio file is required.' });
     }
     const languageCode = req.body?.languageCode || 'unknown';
     const mode = req.body?.mode || 'transcribe';
+
+    if (languageCode !== 'unknown' && !isSupportedLanguage(languageCode)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+    if (!ALLOWED_STT_MODES.has(mode)) {
+      return res.status(400).json({ error: 'Invalid transcription mode.' });
+    }
 
     if (!isSarvamConfigured()) {
       return res.status(503).json({
@@ -475,7 +685,7 @@ router.post('/voice/stt', upload.single('audio'), async (req, res) => {
     const result = await transcribeAudio({
       buffer: req.file.buffer,
       mimetype: req.file.mimetype,
-      filename: req.file.originalname || 'recording.webm',
+      filename: 'recording.webm',
       languageCode,
       mode,
     });
@@ -486,11 +696,17 @@ router.post('/voice/stt', upload.single('audio'), async (req, res) => {
   }
 });
 
-router.post('/voice/tts', async (req, res) => {
+router.post('/voice/tts', ttsLimiter, async (req, res) => {
   try {
     const { text, languageCode = 'en-IN', speaker, pace = 1.0 } = req.body || {};
-    if (!text || typeof text !== 'string' || !text.trim()) {
-      return res.status(400).json({ error: 'Text is required for speech synthesis.' });
+    if (!text || typeof text !== 'string' || !text.trim() || text.length > 10_000) {
+      return res.status(400).json({ error: 'Text for speech synthesis must be 1–10,000 characters.' });
+    }
+    if (!isSupportedLanguage(languageCode)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+    if (speaker !== undefined && (typeof speaker !== 'string' || !/^[a-z0-9_]{2,50}$/i.test(speaker))) {
+      return res.status(400).json({ error: 'Invalid speaker identifier.' });
     }
 
     if (!isSarvamConfigured()) {
