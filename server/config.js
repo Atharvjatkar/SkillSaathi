@@ -27,10 +27,13 @@ function loadOrCreateSessionSecret() {
   return generated;
 }
 
-const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+const extraOrigins = [
+  ...(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  ...(process.env.RENDER_EXTERNAL_URL ? [process.env.RENDER_EXTERNAL_URL.trim()] : []),
+];
 
 export const config = {
   port: Number(process.env.PORT) || 3001,

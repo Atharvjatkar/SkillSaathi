@@ -130,6 +130,14 @@ npm start
 ```
 Express serves the built `dist/` bundle alongside `/api/*` on **http://localhost:3001** (or `process.env.PORT`).
 
+### Deploying on Render (Web Service)
+SkillSaathi is a full-stack Node + React app, so deploy it as a **Render Web Service** (not a Static Site)—a `render.yaml` Blueprint is included in the repository:
+- **Runtime:** Node (`>= 22.0.0`, e.g. `NODE_VERSION=22.18.0`)
+- **Build Command:** `npm install && npm run build`
+- **Start Command:** `npm start`
+- **Health Check Path:** `/api/health`
+- **Environment Variables:** `SARVAM_API_KEY`, `SESSION_SECRET` (64-char hex), and optional `ALLOWED_ORIGINS` (comma-separated URLs if using a custom domain)
+
 ---
 
 ## 5. Project Structure

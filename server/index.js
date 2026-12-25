@@ -56,13 +56,27 @@ const generalApiLimiter = createRateLimiter({
 });
 
 app.use('/api', generalApiLimiter, sessionMiddleware, apiRouter);
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.', code: 'NotFound' });
+});
 
 const distDir = path.join(config.rootDir, 'dist');
-if (fs.existsSync(distDir)) {
+const distIndexPath = path.join(distDir, 'index.html');
+
+if (fs.existsSync(distIndexPath)) {
   app.use(express.static(distDir));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api')) return next();
-    res.sendFile(path.join(distDir, 'index.html'));
+  app.get('*', (_req, res) => {
+    res.sendFile(distIndexPath);
+  });
+} else {
+  console.warn(
+    `[Startup Warning] Frontend build not found at ${distIndexPath}. Run "npm run build" before starting the server.`
+  );
+  app.get('*', (_req, res) => {
+    res
+      .status(503)
+      .type('text/plain')
+      .send('Frontend build (dist/index.html) is missing. Run "npm run build" and restart.');
   });
 }
 
@@ -84,9 +98,9 @@ app.use((err, _req, res, _next) => {
   });
 });
 
-app.listen(config.port, () => {
+app.listen(config.port, '0.0.0.0', () => {
   console.log(
-    `SkillSaathi API listening on http://localhost:${config.port} (Sarvam mode: ${
+    `SkillSaathi API listening on http://0.0.0.0:${config.port} (Sarvam mode: ${
       isSarvamConfigured() ? 'LIVE' : 'DEMO — set SARVAM_API_KEY in .env'
     })`
   );
