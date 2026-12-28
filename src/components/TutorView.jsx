@@ -13,6 +13,7 @@ import {
   Award,
 } from 'lucide-react';
 import { api, createAudioFromBase64 } from '../api/client.js';
+import MarkdownText from '../utils/markdown.jsx';
 
 const QUICK_PROMPTS = [
   'Explain this in simple everyday words',
@@ -384,11 +385,11 @@ export default function TutorView({
                 className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
               >
                 <div
-                  className={`max-w-[85%] rounded-2xl border-3 border-ink px-4 py-3 text-sm font-medium leading-relaxed whitespace-pre-line shadow-[0_4px_0_#17123A] ${
+                  className={`max-w-[85%] rounded-2xl border-3 border-ink px-4 py-3 text-sm font-medium leading-relaxed shadow-[0_4px_0_#17123A] ${
                     isUser ? 'bg-sky text-ink' : 'bg-[#F6F7FC] text-ink'
                   }`}
                 >
-                  {msg.content}
+                  {isUser ? msg.content : <MarkdownText text={msg.content} />}
                   {!isUser && (
                     <div className="mt-2 pt-2 border-t border-ink/15 flex items-center justify-between gap-4">
                       <span className="text-[11px] font-bold text-muted">

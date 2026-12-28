@@ -19,6 +19,7 @@ import { api, createAudioFromBase64 } from '../api/client.js';
 import AskTutorModal from './AskTutorModal.jsx';
 import VisualizerModal from './VisualizerModal.jsx';
 import TeachBackPanel from './TeachBackPanel.jsx';
+import MarkdownText from '../utils/markdown.jsx';
 
 const STAGGER_OFFSETS = [
   'lg:-translate-x-5',
@@ -73,8 +74,11 @@ export default function LessonStudioView({
   const [tutorQuestion, setTutorQuestion] = useState('');
   const [tutorNotice, setTutorNotice] = useState('');
   const [tutorBusy, setTutorBusy] = useState(false);
+  const [pendingReplyAudio, setPendingReplyAudio] = useState(null); // { audioBase64, mimeType }
   const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
   const chunksRef = useRef([]);
+  const micTimerRef = useRef(null);
   const tutorAudioRef = useRef(null);
 
   const allLessons = course ? course.modules.flatMap((m) => m.lessons) : [];
@@ -82,11 +86,23 @@ export default function LessonStudioView({
   const currentContent = currentLesson ? lessonContents[currentLesson.id] : null;
   const currentProgress = currentLesson ? lessonProgress[currentLesson.id] : null;
 
+  function clearMicTimer() {
+    if (micTimerRef.current) {
+      clearTimeout(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+  }
+
   useEffect(() => {
     return () => {
+      clearMicTimer();
       stopAllAudio();
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
         mediaRecorderRef.current.stop();
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
       }
     };
   }, []);
@@ -206,11 +222,58 @@ export default function LessonStudioView({
     }
   }
 
+  async function playTutorAudio(audioBase64, mimeType) {
+    if (!audioBase64) {
+      throw new Error('Voice synthesis returned empty audio.');
+    }
+    stopAllAudio();
+    const { audio, url } = createAudioFromBase64(audioBase64, mimeType);
+    tutorAudioRef.current = audio;
+    setTutorMicState('speaking');
+
+    audio.onended = () => {
+      URL.revokeObjectURL(url);
+      if (tutorAudioRef.current === audio) tutorAudioRef.current = null;
+      setTutorMicState('idle');
+    };
+    audio.onerror = () => {
+      URL.revokeObjectURL(url);
+      if (tutorAudioRef.current === audio) tutorAudioRef.current = null;
+      setTutorMicState('idle');
+      setPendingReplyAudio({ audioBase64, mimeType });
+      setTutorNotice('Audio playback failed for the tutor reply. Tap "Play reply" to try again.');
+    };
+
+    try {
+      await audio.play();
+      setPendingReplyAudio(null);
+    } catch (playErr) {
+      URL.revokeObjectURL(url);
+      if (tutorAudioRef.current === audio) tutorAudioRef.current = null;
+      setTutorMicState('idle');
+      setPendingReplyAudio({ audioBase64, mimeType });
+      if (playErr?.name === 'NotAllowedError') {
+        setTutorNotice('Browser blocked autoplay. Tap "Play reply" below to listen.');
+      } else {
+        setTutorNotice(
+          `Audio playback failed: ${playErr?.message || 'unable to play audio'}. Tap "Play reply" to try again.`
+        );
+      }
+    }
+  }
+
+  async function handlePlayPendingReply() {
+    if (!pendingReplyAudio) return;
+    setTutorNotice('');
+    await playTutorAudio(pendingReplyAudio.audioBase64, pendingReplyAudio.mimeType);
+  }
+
   async function sendQuickTutor(text) {
     const clean = (text || tutorQuestion).trim();
     if (!clean || !course || tutorBusy) return;
     setTutorQuestion('');
     setTutorNotice('');
+    setPendingReplyAudio(null);
     setTutorBusy(true);
     try {
       const res = await api.sendTutorMessage({
@@ -222,22 +285,21 @@ export default function LessonStudioView({
       onNewTutorMessages(course.id, [res.userMessage, res.assistantMessage]);
 
       if (sarvamConfigured && res.assistantMessage?.content) {
-        setTutorMicState('speaking');
         try {
           const tts = await api.synthesizeSpeech({
             text: res.assistantMessage.content,
             languageCode: language,
           });
-          const { audio } = createAudioFromBase64(tts.audioBase64, tts.mimeType);
-          tutorAudioRef.current = audio;
-          audio.onended = () => setTutorMicState('idle');
-          await audio.play();
-        } catch {
+          await playTutorAudio(tts.audioBase64, tts.mimeType);
+        } catch (ttsErr) {
           setTutorMicState('idle');
+          setTutorNotice(
+            `Text-to-speech failed: ${ttsErr?.message || 'could not synthesize audio'}. You can still read the reply below.`
+          );
         }
       }
     } catch (err) {
-      setTutorNotice(err.message);
+      setTutorNotice(`Tutor reply failed: ${err?.message || 'could not reach the tutor.'}`);
     } finally {
       setTutorBusy(false);
     }
@@ -255,20 +317,23 @@ export default function LessonStudioView({
     }
 
     if (tutorMicState === 'listening') {
+      clearMicTimer();
       mediaRecorderRef.current?.stop();
       return;
     }
 
     if (tutorMicState === 'processing') return;
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setTutorNotice('Microphone not supported in this browser.');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setTutorNotice('Microphone recording is not supported in this browser.');
       return;
     }
 
     try {
       setTutorNotice('');
+      setPendingReplyAudio(null);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
 
@@ -276,11 +341,22 @@ export default function LessonStudioView({
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
 
-      recorder.onstop = async () => {
+      recorder.onerror = (e) => {
+        clearMicTimer();
         stream.getTracks().forEach((t) => t.stop());
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        setTutorMicState('idle');
+        setTutorNotice(`Recording failed: ${e?.error?.message || 'microphone capture error'}.`);
+      };
+
+      recorder.onstop = async () => {
+        clearMicTimer();
+        stream.getTracks().forEach((t) => t.stop());
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         if (blob.size < 400) {
           setTutorMicState('idle');
+          setTutorNotice('Recording was too short or silent. Tap the mic, speak, then tap again to send.');
           return;
         }
         setTutorMicState('processing');
@@ -291,20 +367,34 @@ export default function LessonStudioView({
             await sendQuickTutor(stt.transcript);
           } else {
             setTutorMicState('idle');
-            setTutorNotice('Could not detect speech. Try again.');
+            setTutorNotice('Could not detect speech in your recording. Try again.');
           }
         } catch (err) {
           setTutorMicState('idle');
-          setTutorNotice(err.message);
+          setTutorNotice(`Speech-to-text failed: ${err?.message || 'transcription error'}.`);
         }
       };
 
       mediaRecorderRef.current = recorder;
       recorder.start();
       setTutorMicState('listening');
-    } catch {
+      clearMicTimer();
+      micTimerRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+          setTutorNotice('Stopped listening after 15 seconds — sending recording.');
+          mediaRecorderRef.current.stop();
+        }
+      }, 15000);
+    } catch (err) {
+      clearMicTimer();
       setTutorMicState('idle');
-      setTutorNotice('Microphone access denied.');
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        setTutorNotice('Microphone access denied. Please allow mic permission in your browser settings.');
+      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        setTutorNotice('No microphone detected. Connect a microphone or type your question below.');
+      } else {
+        setTutorNotice(`Could not start recording: ${err?.message || 'microphone error'}.`);
+      }
     }
   }
 
@@ -336,11 +426,11 @@ export default function LessonStudioView({
   let flatIndex = 0;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-10">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start pb-10 lg:pb-0 lg:h-[calc(100vh-6.25rem)]">
       {/* LEFT COLUMN: Sky Quest Level Path (stacks above lesson on mobile) */}
       <aside
         aria-label="Quest level path"
-        className="lg:col-span-3 tactile-card-lg bg-sky p-5 text-ink"
+        className="lg:col-span-3 lg:h-full lg:overflow-y-auto tactile-card-lg bg-sky p-5 text-ink"
       >
         <h2 className="text-xl font-extrabold text-center text-ink mb-5">
           {course.skill} quest
@@ -405,7 +495,7 @@ export default function LessonStudioView({
       </aside>
 
       {/* CENTER COLUMN: Lesson Card + Your Turn Exercise Card */}
-      <section className="lg:col-span-6 space-y-5 min-w-0">
+      <section className="lg:col-span-6 lg:h-full lg:overflow-y-auto lg:pr-1 lg:pb-2 space-y-5 min-w-0">
         {currentLesson && (
           <>
             {/* Lesson Card */}
@@ -420,17 +510,68 @@ export default function LessonStudioView({
                   </h1>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => loadLesson(true)}
-                  disabled={loadingLesson}
-                  title="Regenerate lesson"
-                  className="tactile-btn bg-surface text-ink px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingLesson ? 'animate-spin' : ''}`} />
-                  Refresh
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleListenLesson}
+                    disabled={loadingLesson || !currentContent || ttsState === 'loading'}
+                    aria-disabled={!sarvamConfigured}
+                    className="tactile-btn bg-yellow text-ink px-3.5 py-1.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {ttsState === 'loading' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : ttsState === 'playing' ? (
+                      <Square className="w-3.5 h-3.5 fill-ink" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 fill-ink" />
+                    )}
+                    {ttsState === 'playing' ? 'Stop' : 'Listen'}
+                  </button>
+
+                  <div className="inline-flex items-center gap-0.5 bg-[#F2F3FA] border-2 border-ink rounded-xl p-0.5">
+                    {[0.85, 1.0, 1.2].map((spd) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        onClick={() => setTtsSpeed(spd)}
+                        className={`px-1.5 py-0.5 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                          ttsSpeed === spd ? 'bg-ink text-white' : 'text-ink'
+                        }`}
+                      >
+                        {spd}x
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setVisualizerOpen(true)}
+                    disabled={loadingLesson || !currentContent}
+                    className="tactile-btn bg-sky text-ink px-3.5 py-1.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Visualize It
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => loadLesson(true)}
+                    disabled={loadingLesson}
+                    title="Regenerate lesson"
+                    className="tactile-btn bg-surface text-ink px-3 py-1.5 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingLesson ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
               </div>
+
+              {ttsNotice && (
+                <div className="rounded-xl bg-yellow/30 border-2 border-ink px-3 py-2 text-xs font-bold text-ink flex items-center gap-2">
+                  <Volume2 className="w-4 h-4 text-pink shrink-0" />
+                  <span>{ttsNotice}</span>
+                </div>
+              )}
 
               {loadingLesson && (
                 <div className="py-10 text-center space-y-3">
@@ -450,13 +591,13 @@ export default function LessonStudioView({
               {!loadingLesson && currentContent && (
                 <div className="space-y-5">
                   {/* Concept Explanation */}
-                  <div className="text-base font-medium text-ink leading-relaxed whitespace-pre-line max-w-[68ch]">
+                  <div className="text-base font-medium text-ink leading-relaxed whitespace-pre-line max-w-[85ch]">
                     {currentContent.explanation}
                   </div>
 
                   {/* Practical Examples + Dark Ink Code Block */}
                   {(currentContent.examples || []).map((ex, idx) => (
-                    <div key={idx} className="space-y-2">
+                    <div key={idx} className="space-y-2 max-w-[85ch]">
                       <div className="text-sm font-extrabold text-ink">{ex.title}</div>
                       {ex.description && (
                         <p className="text-sm text-muted leading-relaxed">{ex.description}</p>
@@ -468,57 +609,6 @@ export default function LessonStudioView({
                       )}
                     </div>
                   ))}
-
-                  {/* Bulbul Listen + Visualize It Controls */}
-                  <div className="flex flex-wrap items-center gap-3 pt-1">
-                    <button
-                      type="button"
-                      onClick={handleListenLesson}
-                      disabled={ttsState === 'loading'}
-                      aria-disabled={!sarvamConfigured}
-                      className="tactile-btn bg-yellow text-ink px-5 py-2.5 text-sm font-extrabold inline-flex items-center gap-2 cursor-pointer"
-                    >
-                      {ttsState === 'loading' ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : ttsState === 'playing' ? (
-                        <Square className="w-4 h-4 fill-ink" />
-                      ) : (
-                        <Play className="w-4 h-4 fill-ink" />
-                      )}
-                      {ttsState === 'playing' ? 'Stop' : 'Listen'}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVisualizerOpen(true)}
-                      className="tactile-btn bg-sky text-ink px-4 py-2.5 text-sm font-extrabold inline-flex items-center gap-2 cursor-pointer"
-                    >
-                      <Eye className="w-4 h-4" />
-                      Visualize It
-                    </button>
-
-                    <div className="inline-flex items-center gap-1 bg-[#F2F3FA] border-3 border-ink rounded-2xl p-1 shadow-[0_3px_0_#17123A]">
-                      {[0.85, 1.0, 1.2].map((spd) => (
-                        <button
-                          key={spd}
-                          type="button"
-                          onClick={() => setTtsSpeed(spd)}
-                          className={`px-2 py-0.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                            ttsSpeed === spd ? 'bg-ink text-white' : 'text-ink'
-                          }`}
-                        >
-                          {spd}x
-                        </button>
-                      ))}
-                    </div>
-
-                    {ttsNotice && (
-                      <span className="text-xs font-bold text-muted flex items-center gap-1">
-                        <Volume2 className="w-3.5 h-3.5 text-pink" />
-                        {ttsNotice}
-                      </span>
-                    )}
-                  </div>
 
                   {/* Collapsible Objectives & Key Takeaways */}
                   <div className="pt-2 border-t-2 border-[#E9EBF6]">
@@ -756,6 +846,7 @@ export default function LessonStudioView({
       <VisualizerModal
         open={visualizerOpen}
         onClose={() => setVisualizerOpen(false)}
+        lessonTitle={currentLesson?.title || ''}
         defaultTopic={`${course.skill} ${currentLesson?.title || ''}`}
         language={language}
         sarvamConfigured={sarvamConfigured}
@@ -766,7 +857,7 @@ export default function LessonStudioView({
       {/* RIGHT COLUMN: Stuck? Just ask. Voice Tutor */}
       <aside
         aria-label="Voice tutor quick help"
-        className="lg:col-span-3 tactile-card-lg bg-surface p-5 sm:p-6 text-center space-y-5 lg:sticky lg:top-4"
+        className="lg:col-span-3 lg:h-full lg:overflow-y-auto tactile-card-lg bg-surface p-5 sm:p-6 text-center space-y-5"
       >
         <h2 className="text-2xl font-extrabold text-ink">Stuck? Just ask.</h2>
 
@@ -802,7 +893,7 @@ export default function LessonStudioView({
 
           <div className="text-sm font-extrabold text-ink">
             {tutorMicState === 'listening'
-              ? 'Listening...'
+              ? 'Listening... tap to send'
               : tutorMicState === 'processing'
                 ? 'Processing...'
                 : tutorMicState === 'speaking'
@@ -817,9 +908,20 @@ export default function LessonStudioView({
           </div>
         )}
 
+        {pendingReplyAudio && (
+          <button
+            type="button"
+            onClick={handlePlayPendingReply}
+            className="tactile-btn bg-yellow text-ink w-full px-3.5 py-2 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <Volume2 className="w-4 h-4" />
+            Play reply
+          </button>
+        )}
+
         {latestReply && (
-          <div className="rounded-2xl bg-[#F6F7FC] border-2 border-ink p-3.5 text-left text-xs font-semibold text-ink leading-relaxed max-h-44 overflow-y-auto">
-            {latestReply.content}
+          <div className="rounded-2xl bg-[#F6F7FC] border-2 border-ink p-3.5 text-left text-xs font-semibold text-ink leading-relaxed max-h-52 overflow-y-auto">
+            <MarkdownText text={latestReply.content} />
           </div>
         )}
 

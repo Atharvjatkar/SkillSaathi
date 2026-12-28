@@ -41,25 +41,30 @@ const OPERATIONS_BY_STRUCTURE = {
 
 const DEFAULT_VALUES_STRING = '12, 27, 45, 63, 81';
 
-function inferStructureFromTopic(topic) {
+function detectRelevantStructure(topic) {
   const lower = String(topic || '').toLowerCase();
-  if (
-    lower.includes('stack') ||
-    lower.includes('lifo') ||
-    lower.includes('push') ||
-    lower.includes('pop')
-  ) {
+  if (/\b(stack|stacks|lifo|push|pop|call stack)\b/.test(lower)) {
     return 'stack';
   }
   if (
-    lower.includes('linked') ||
-    lower.includes('linked_list') ||
-    lower.includes('node') ||
-    lower.includes('pointer')
+    /\b(linked[\s_-]?list|linked[\s_-]?lists|singly linked|doubly linked|node|nodes|pointer|pointers)\b/.test(
+      lower
+    )
   ) {
     return 'linked_list';
   }
-  return 'array';
+  if (
+    /\b(array|arrays|list|lists|slice|slices|index|indexing|binary search|linear search)\b/.test(
+      lower
+    )
+  ) {
+    return 'array';
+  }
+  return null;
+}
+
+function inferStructureFromTopic(topic) {
+  return detectRelevantStructure(topic) || 'array';
 }
 
 function parseInitialValues(rawText) {
@@ -862,6 +867,7 @@ function LinkedListSvg({ step }) {
 export default function VisualizerModal({
   open,
   onClose,
+  lessonTitle = '',
   defaultTopic = '',
   language = 'en',
   sarvamConfigured = false,
@@ -879,6 +885,8 @@ export default function VisualizerModal({
   const [generating, setGenerating] = useState(false);
   const [sceneNotice, setSceneNotice] = useState('');
   const [isDemoScene, setIsDemoScene] = useState(false);
+  const [topicUnsupported, setTopicUnsupported] = useState(false);
+  const [showSandboxAnyway, setShowSandboxAnyway] = useState(false);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [ttsStatus, setTtsStatus] = useState('idle'); // idle | loading | playing
@@ -981,7 +989,7 @@ export default function VisualizerModal({
     [defaultTopic, language, onGenerateScene, stopPlaybackResources]
   );
 
-  // Auto-load inferred default visualization when opened
+  // Auto-load inferred default visualization when opened (only if topic matches supported DS)
   useEffect(() => {
     if (!open) {
       sceneReqSeqRef.current += 1;
@@ -990,7 +998,9 @@ export default function VisualizerModal({
       return;
     }
 
-    const inferredStructure = inferStructureFromTopic(defaultTopic);
+    const detected = detectRelevantStructure(`${lessonTitle} ${defaultTopic}`);
+    const isUnsupported = detected === null;
+    const inferredStructure = detected || 'array';
     const inferredOp = inferredStructure === 'stack' ? 'push' : 'traversal';
     const initialTarget = inferredStructure === 'stack' ? '99' : '45';
 
@@ -998,6 +1008,19 @@ export default function VisualizerModal({
     setOperation(inferredOp);
     setValuesInput(DEFAULT_VALUES_STRING);
     setTargetInput(initialTarget);
+    setTopicUnsupported(isUnsupported);
+    setShowSandboxAnyway(false);
+    setSceneNotice('');
+    setAudioNotice('');
+
+    if (isUnsupported) {
+      setGenerating(false);
+      setSteps([]);
+      setCurrentStep(0);
+      setIsDemoScene(false);
+      setSceneTitle('Visualizer Scope');
+      return;
+    }
 
     loadScene({
       nextStructure: inferredStructure,
@@ -1005,7 +1028,7 @@ export default function VisualizerModal({
       nextValuesText: DEFAULT_VALUES_STRING,
       nextTarget: initialTarget,
     });
-  }, [open, defaultTopic, loadScene, stopPlaybackResources]);
+  }, [open, lessonTitle, defaultTopic, loadScene, stopPlaybackResources]);
 
   // Escape key closes modal
   useEffect(() => {
@@ -1141,10 +1164,21 @@ export default function VisualizerModal({
 
   function handleStructureChange(nextStruct) {
     setStructure(nextStruct);
+    setShowSandboxAnyway(true);
     const validOps = OPERATIONS_BY_STRUCTURE[nextStruct] || [];
     if (!validOps.some((op) => op.value === operation)) {
       setOperation(validOps[0]?.value || 'traversal');
     }
+  }
+
+  function handleOpenSandboxAnyway() {
+    setShowSandboxAnyway(true);
+    loadScene({
+      nextStructure: structure,
+      nextOperation: operation,
+      nextValuesText: valuesInput,
+      nextTarget: targetInput,
+    });
   }
 
   function handlePlay() {
@@ -1233,19 +1267,56 @@ export default function VisualizerModal({
           </button>
         </div>
 
-        {/* Controls Row */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            loadScene({
-              nextStructure: structure,
-              nextOperation: operation,
-              nextValuesText: valuesInput,
-              nextTarget: targetInput,
-            });
-          }}
-          className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
-        >
+        {topicUnsupported && !showSandboxAnyway ? (
+          <div className="rounded-2xl border-3 border-ink bg-sky/35 p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-6 h-6 text-ink shrink-0 mt-0.5" />
+              <div className="space-y-1.5">
+                <h3 className="text-base font-extrabold text-ink">
+                  No relevant diagram for “{lessonTitle || defaultTopic || 'this lesson'}”
+                </h3>
+                <p className="text-sm font-semibold text-ink leading-relaxed">
+                  Interactive SVG step animations are built specifically for{' '}
+                  <strong>Arrays</strong>, <strong>Stacks</strong>, and{' '}
+                  <strong>Linked Lists</strong>. Because this lesson covers another topic, we
+                  didn’t load a misleading array diagram—please use the lesson text, code
+                  examples, or Voice Tutor instead.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleClose}
+                className="tactile-btn bg-yellow text-ink px-4 py-2 text-xs font-extrabold cursor-pointer"
+              >
+                Back to lesson
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenSandboxAnyway}
+                className="tactile-btn bg-surface text-ink px-4 py-2 text-xs font-extrabold cursor-pointer"
+              >
+                Try Array / Stack / Linked List sandbox anyway
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Controls Row */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setShowSandboxAnyway(true);
+                loadScene({
+                  nextStructure: structure,
+                  nextOperation: operation,
+                  nextValuesText: valuesInput,
+                  nextTarget: targetInput,
+                });
+              }}
+              className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
+            >
           <div className="sm:col-span-3">
             <label
               htmlFor="viz-structure"
@@ -1466,6 +1537,8 @@ export default function VisualizerModal({
             </button>
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );
