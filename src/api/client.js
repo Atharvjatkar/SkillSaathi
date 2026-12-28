@@ -87,6 +87,55 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  askTutorHint: (payload) =>
+    request('/tutor/hint', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  generateVisualization: (payload) =>
+    request('/visualize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  submitTeachBack: ({ courseId, lessonId, audioBlob, transcriptText, language = 'en-IN' }) => {
+    if (audioBlob) {
+      const form = new FormData();
+      form.append('audio', audioBlob, 'teachback.webm');
+      form.append('courseId', courseId);
+      form.append('language', language);
+      return request(`/lessons/${lessonId}/teachback`, {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return request(`/lessons/${lessonId}/teachback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ courseId, transcript: transcriptText, language }),
+    });
+  },
+
+  applyRoadmapUpdate: (courseId, modules) =>
+    request(`/courses/${courseId}/roadmap/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modules }),
+    }),
+
+  extractVisionText: (file, languageCode = 'en-IN') => {
+    const form = new FormData();
+    form.append('image', file);
+    form.append('languageCode', languageCode);
+    return request('/vision/extract', {
+      method: 'POST',
+      body: form,
+    });
+  },
 };
 
 export function createAudioFromBase64(base64, mimeType = 'audio/wav') {

@@ -10,7 +10,9 @@ import {
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import {
   extractJson,
+  extractTextWithVision,
   generateChatCompletion,
+  generateToolChatCompletion,
   SarvamApiError,
   synthesizeSpeech,
   transcribeAudio,
@@ -21,6 +23,8 @@ import {
   buildDemoQuiz,
   buildDemoTutorReply,
 } from '../services/demoFallback.js';
+import { buildVisualizationScene } from '../services/visualizer.js';
+import { executeTutorTool, TUTOR_TOOLS } from '../services/tutorTools.js';
 import * as store from '../db/store.js';
 
 const router = express.Router();
@@ -44,6 +48,7 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'audio/flac',
   'video/webm',
 ]);
+const ALLOWED_VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'application/pdf']);
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -60,6 +65,21 @@ const upload = multer({
   },
 });
 
+const visionUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter(_req, file, cb) {
+    const baseMime = String(file.mimetype || '').split(';')[0].trim().toLowerCase();
+    if (ALLOWED_VISION_MIMES.has(baseMime)) {
+      return cb(null, true);
+    }
+    const err = new Error('Unsupported image format. Please upload PNG, JPEG, or PDF.');
+    err.status = 400;
+    err.name = 'InvalidImageType';
+    return cb(err);
+  },
+});
+
 function handleUpload(req, res, next) {
   upload.single('audio')(req, res, (err) => {
     if (!err) return next();
@@ -71,6 +91,28 @@ function handleUpload(req, res, next) {
     }
     return res.status(err.status || 400).json({
       error: err.message || 'Invalid audio upload.',
+      code: err.name || 'BadRequest',
+    });
+  });
+}
+
+function handleOptionalAudioUpload(req, res, next) {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.includes('multipart/form-data')) return next();
+  return handleUpload(req, res, next);
+}
+
+function handleVisionUpload(req, res, next) {
+  visionUpload.single('image')(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({
+        error: 'Image exceeds the 5 MB limit.',
+        code: 'PayloadTooLarge',
+      });
+    }
+    return res.status(err.status || 400).json({
+      error: err.message || 'Invalid image upload.',
       code: err.name || 'BadRequest',
     });
   });
@@ -118,6 +160,24 @@ const ttsLimiter = createRateLimiter({
   maxPerSession: 20,
   maxPerIp: 40,
   name: 'voice_tts',
+});
+const visualizeLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 15,
+  maxPerIp: 30,
+  name: 'visualize',
+});
+const teachbackLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 12,
+  maxPerIp: 24,
+  name: 'teachback',
+});
+const visionLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 8,
+  maxPerIp: 16,
+  name: 'vision_extract',
 });
 
 function sanitizeLogMessage(msg) {
@@ -462,7 +522,13 @@ router.post('/lessons/:lessonId/exercise/check', exerciseLimiter, async (req, re
 
 router.post('/tutor/chat', tutorLimiter, async (req, res) => {
   try {
-    const { courseId, lessonId = null, message, language = 'en-IN' } = req.body || {};
+    const {
+      courseId,
+      lessonId = null,
+      message,
+      language = 'en-IN',
+      visionContext = '',
+    } = req.body || {};
     if (!isValidId(courseId)) {
       return res.status(400).json({ error: 'Valid courseId is required.' });
     }
@@ -471,6 +537,9 @@ router.post('/tutor/chat', tutorLimiter, async (req, res) => {
     }
     if (!message || typeof message !== 'string' || !message.trim() || message.trim().length > 1500) {
       return res.status(400).json({ error: 'Message must be between 1 and 1,500 characters.' });
+    }
+    if (visionContext !== undefined && typeof visionContext !== 'string') {
+      return res.status(400).json({ error: 'Invalid visionContext.' });
     }
     if (!isSupportedLanguage(language)) {
       return res.status(400).json({ error: 'Unsupported language code.' });
@@ -486,35 +555,85 @@ router.post('/tutor/chat', tutorLimiter, async (req, res) => {
 
     const langMeta = getLanguageMeta(language);
     const cleanMsg = message.trim();
+    const cleanVision = String(visionContext || '').trim().slice(0, 3000);
+    const storedUserText = cleanVision
+      ? `${cleanMsg}\n\n[Attached image text]: ${cleanVision}`
+      : cleanMsg;
 
     const history = store.getTutorMessages(req.sessionId, courseId, 12);
     const userMsg = store.addTutorMessage(req.sessionId, {
       courseId,
       lessonId,
       role: 'user',
-      content: cleanMsg,
+      content: storedUserText,
       language: langMeta.code,
     });
 
-    let replyText;
+    let replyText = '';
     let isDemo = false;
     let usedModel = config.models.tutor;
+    const toolEvents = [];
+    let createdQuiz = null;
+    let pendingRoadmapUpdate = null;
 
     if (!isSarvamConfigured()) {
-      const demo = buildDemoTutorReply({
-        message: cleanMsg,
-        course,
-        lesson: found?.lesson,
-        language: langMeta.code,
-      });
-      replyText = demo.reply;
       isDemo = true;
-      usedModel = demo.model;
+      usedModel = 'demo-mode';
+      const lower = cleanMsg.toLowerCase();
+
+      if (/weak|struggl|mistake|score|review/.test(lower)) {
+        const out = await executeTutorTool({
+          sessionId: req.sessionId,
+          courseId,
+          name: 'get_weak_topics',
+          args: {},
+          language: langMeta.code,
+          sarvamConfigured: false,
+        });
+        toolEvents.push({ name: 'get_weak_topics', summary: out.result.summary });
+        replyText = `[Demo Mode] I checked your progress in ${course.skill}: ${out.result.summary}`;
+      } else if (/quiz|test me|practice questions/.test(lower)) {
+        const out = await executeTutorTool({
+          sessionId: req.sessionId,
+          courseId,
+          name: 'create_quiz',
+          args: { numQuestions: 3 },
+          language: langMeta.code,
+          sarvamConfigured: false,
+        });
+        createdQuiz = out.createdQuiz || null;
+        toolEvents.push({ name: 'create_quiz', summary: `Created "${out.result.title}"` });
+        replyText = `[Demo Mode] I generated a ${out.result.questionCount}-question practice quiz ("${out.result.title}"). Open it below when ready!`;
+      } else if (/roadmap|update path|adjust.*plan|add.*lesson|change.*plan/.test(lower)) {
+        const out = await executeTutorTool({
+          sessionId: req.sessionId,
+          courseId,
+          name: 'update_roadmap',
+          args: { reason: cleanMsg, action: 'add_review' },
+          language: langMeta.code,
+          sarvamConfigured: false,
+        });
+        pendingRoadmapUpdate = out.pendingRoadmapUpdate || null;
+        toolEvents.push({ name: 'update_roadmap', summary: 'Proposed roadmap update (awaiting confirmation)' });
+        replyText = `[Demo Mode] I prepared a roadmap update proposal: ${out.result.summary} Please confirm below if you want me to apply it.`;
+      } else {
+        const demo = buildDemoTutorReply({
+          message: storedUserText,
+          course,
+          lesson: found?.lesson,
+          language: langMeta.code,
+        });
+        replyText = demo.reply;
+      }
     } else {
       const systemPrompt = `You are SkillSaathi, a friendly, patient personal AI tutor helping a ${course.level} learner master ${course.skill}.
 Learner's goal: ${course.goal}.
 ${found ? `Current lesson: "${found.lesson.title}" (${found.lesson.summary}).` : ''}
-Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explanations, practical real-world analogies, and concise code/examples when helpful. End with a short check-in question or suggested next thought when natural.`;
+You have server tools:
+- get_weak_topics: inspect missed quiz questions, low quiz scores, and incomplete lessons.
+- create_quiz: build a targeted 3-4 question practice quiz on weak or requested topics.
+- update_roadmap: propose adding review/practice lessons or reordering focus. It does NOT save changes until the learner confirms; always ask the learner to confirm before any roadmap change takes effect.
+Respond in ${langMeta.name} (${langMeta.nativeName}) using clear, simple explanations.`;
 
       const chatMessages = [
         { role: 'system', content: systemPrompt },
@@ -522,16 +641,68 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explana
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: m.content,
         })),
-        { role: 'user', content: cleanMsg },
+        { role: 'user', content: storedUserText },
       ];
 
-      const completion = await generateChatCompletion({
-        model: config.models.tutor,
-        temperature: 0.6,
-        maxTokens: 900,
-        messages: chatMessages,
-      });
-      replyText = completion.content;
+      for (let round = 0; round < 3; round += 1) {
+        const completion = await generateToolChatCompletion({
+          model: config.models.tutor,
+          tools: TUTOR_TOOLS,
+          toolChoice: 'auto',
+          temperature: 0.55,
+          maxTokens: 1100,
+          messages: chatMessages,
+        });
+
+        const msg = completion.message;
+        const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+        if (calls.length === 0) {
+          replyText = (msg.content || '').trim();
+          break;
+        }
+
+        chatMessages.push({
+          role: 'assistant',
+          content: msg.content || null,
+          tool_calls: calls,
+        });
+
+        for (const tc of calls) {
+          const fnName = tc?.function?.name;
+          const fnArgs = tc?.function?.arguments;
+          const out = await executeTutorTool({
+            sessionId: req.sessionId,
+            courseId,
+            name: fnName,
+            args: fnArgs,
+            language: langMeta.code,
+            sarvamConfigured: true,
+          });
+          if (out.createdQuiz) createdQuiz = out.createdQuiz;
+          if (out.pendingRoadmapUpdate) pendingRoadmapUpdate = out.pendingRoadmapUpdate;
+          toolEvents.push({
+            name: fnName,
+            summary: out.result?.summary || out.result?.title || 'Executed tool',
+          });
+
+          chatMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify(out.result),
+          });
+        }
+      }
+
+      if (!replyText) {
+        const fallback = await generateChatCompletion({
+          model: config.models.tutor,
+          temperature: 0.5,
+          maxTokens: 700,
+          messages: chatMessages,
+        });
+        replyText = fallback.content;
+      }
     }
 
     const assistantMsg = store.addTutorMessage(req.sessionId, {
@@ -544,11 +715,326 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using simple, clear explana
     });
 
     store.recordDailyActivity(req.sessionId, { minutes: 2 });
-    res.json({ userMessage: userMsg, assistantMessage: assistantMsg, model: usedModel, isDemo });
+    res.json({
+      userMessage: userMsg,
+      assistantMessage: assistantMsg,
+      model: usedModel,
+      isDemo,
+      toolEvents,
+      createdQuiz,
+      pendingRoadmapUpdate,
+    });
   } catch (err) {
     handleApiError(res, err);
   }
 });
+
+router.post('/tutor/hint', tutorLimiter, async (req, res) => {
+  try {
+    const {
+      courseId,
+      lessonId = null,
+      kind = 'exercise',
+      problem,
+      learnerAnswer = '',
+      errorText = '',
+      level = 1,
+      revealAnswerAllowed = true,
+      language = 'en-IN',
+    } = req.body || {};
+
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Valid courseId is required.' });
+    }
+    if (lessonId !== null && !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Invalid lessonId.' });
+    }
+    if (kind !== 'exercise' && kind !== 'quiz') {
+      return res.status(400).json({ error: 'kind must be exercise or quiz.' });
+    }
+    if (!problem || typeof problem !== 'string' || !problem.trim() || problem.trim().length > 2000) {
+      return res.status(400).json({ error: 'Problem text must be 1–2,000 characters.' });
+    }
+    if (typeof learnerAnswer !== 'string' || learnerAnswer.length > 2000) {
+      return res.status(400).json({ error: 'learnerAnswer exceeds 2,000 characters.' });
+    }
+    if (typeof errorText !== 'string' || errorText.length > 1000) {
+      return res.status(400).json({ error: 'errorText exceeds 1,000 characters.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const hintLevel = Math.min(3, Math.max(1, Math.round(Number(level) || 1)));
+    const allowSolution = Boolean(revealAnswerAllowed);
+
+    if (kind === 'quiz' && !allowSolution && hintLevel >= 3) {
+      return res.status(403).json({
+        error: 'Submit your quiz answer first before unlocking the solution.',
+        code: 'HintSolutionLocked',
+      });
+    }
+
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
+
+    const levelLabels = { 1: 'Nudge', 2: 'Approach', 3: 'Solution' };
+    const langMeta = getLanguageMeta(language);
+    let hint;
+    let isDemo = false;
+
+    if (!isSarvamConfigured()) {
+      isDemo = true;
+      if (hintLevel === 1) {
+        hint = `[Demo Mode — Nudge] Focus on the key rule in "${problem.slice(0, 80)}...". Check what input you are given and what the question is actually asking for.`;
+      } else if (hintLevel === 2) {
+        hint = `[Demo Mode — Approach] Break it into 2 small steps: (1) identify the core pattern or constraint, (2) eliminate options or test a tiny sample input against your attempt.`;
+      } else {
+        hint = `[Demo Mode — Solution] Walk through the problem step-by-step using the lesson rule and verify the final output matches all constraints.`;
+      }
+    } else {
+      const levelInstruction =
+        hintLevel === 1
+          ? 'Give ONLY a short Level 1 Nudge (1-2 sentences): point out what to notice or check without giving away the method or final answer.'
+          : hintLevel === 2
+            ? 'Give ONLY a Level 2 Approach (2-4 bullet points or short sentences): outline the step-by-step strategy without writing the final answer or complete solution code.'
+            : 'Give a clear Level 3 Solution with brief explanation of why it works.';
+
+      const quizGuard =
+        kind === 'quiz' && !allowSolution
+          ? 'CRITICAL: This is an unsubmitted quiz question. You MUST NOT reveal which option is correct or state the final answer.'
+          : '';
+
+      const completion = await generateChatCompletion({
+        model: config.models.tutor,
+        temperature: 0.4,
+        maxTokens: 500,
+        messages: [
+          {
+            role: 'system',
+            content: `You are SkillSaathi giving a Level ${hintLevel} (${levelLabels[hintLevel]}) hint for a ${course.level} ${course.skill} ${kind}. ${levelInstruction} ${quizGuard} Respond in ${langMeta.name} (${langMeta.nativeName}).`,
+          },
+          {
+            role: 'user',
+            content: `Problem:\n${problem.trim()}\n\nLearner's current answer/code:\n${learnerAnswer.trim() || '(none yet)'}\n\nError or feedback:\n${errorText.trim() || '(none)'}`,
+          },
+        ],
+      });
+      hint = completion.content;
+    }
+
+    res.json({
+      hint,
+      level: hintLevel,
+      label: levelLabels[hintLevel],
+      maxAllowedLevel: kind === 'quiz' && !allowSolution ? 2 : 3,
+      isDemo,
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/courses/:courseId/roadmap/apply', (req, res) => {
+  try {
+    const { courseId } = req.params;
+    const { modules } = req.body || {};
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Invalid courseId.' });
+    }
+    if (!Array.isArray(modules) || modules.length === 0 || modules.length > 8) {
+      return res.status(400).json({ error: 'Modules must be an array of 1–8 modules.' });
+    }
+    for (const mod of modules) {
+      if (!mod || typeof mod.title !== 'string' || !mod.title.trim()) {
+        return res.status(400).json({ error: 'Each module must have a title.' });
+      }
+      if (!Array.isArray(mod.lessons) || mod.lessons.length === 0 || mod.lessons.length > 8) {
+        return res.status(400).json({ error: 'Each module must contain 1–8 lessons.' });
+      }
+    }
+
+    const updated = store.updateCourseModules(req.sessionId, courseId, modules);
+    if (!updated) {
+      return res.status(404).json({ error: 'Course not found.' });
+    }
+
+    res.json({ course: updated, state: store.getAppState(req.sessionId) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/visualize', visualizeLimiter, async (req, res) => {
+  try {
+    const {
+      type = 'array',
+      operation = 'traversal',
+      data,
+      target = null,
+      language = 'en-IN',
+    } = req.body || {};
+
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const result = await buildVisualizationScene({
+      type,
+      operation,
+      data,
+      target,
+      language,
+      sarvamConfigured: isSarvamConfigured(),
+    });
+
+    res.json(result);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post(
+  '/lessons/:lessonId/teachback',
+  teachbackLimiter,
+  handleOptionalAudioUpload,
+  async (req, res) => {
+    try {
+      const { lessonId } = req.params;
+      const courseId = req.body?.courseId;
+      const language = req.body?.language || 'en-IN';
+      let transcriptText = typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
+
+      if (!isValidId(courseId) || !isValidId(lessonId)) {
+        return res.status(400).json({ error: 'Valid courseId and lessonId are required.' });
+      }
+      if (!isSupportedLanguage(language)) {
+        return res.status(400).json({ error: 'Unsupported language code.' });
+      }
+
+      const course = store.getCourseById(req.sessionId, courseId);
+      if (!course) return res.status(404).json({ error: 'Course not found.' });
+      const found = store.findLessonInCourse(course, lessonId);
+      if (!found) return res.status(404).json({ error: 'Lesson not found.' });
+
+      if (req.file) {
+        if (!isSarvamConfigured()) {
+          return res.status(503).json({
+            error: 'Saaras Speech-to-Text for Teach-Back requires SARVAM_API_KEY in .env.',
+            code: 'SarvamConfigError',
+            isDemo: true,
+          });
+        }
+        const stt = await transcribeAudio({
+          buffer: req.file.buffer,
+          mimetype: req.file.mimetype,
+          filename: 'teachback.webm',
+          languageCode: language,
+          mode: 'transcribe',
+        });
+        transcriptText = (stt.transcript || '').trim();
+      }
+
+      if (!transcriptText || transcriptText.length > 4000) {
+        return res
+          .status(400)
+          .json({ error: 'Please record or enter your explanation (1–4,000 characters).' });
+      }
+
+      const lessonContent = store.getLessonContent(req.sessionId, lessonId);
+      const rawObjectives = Array.isArray(lessonContent?.objectives)
+        ? lessonContent.objectives.slice(0, 3)
+        : [];
+      const objectives =
+        rawObjectives.length === 3
+          ? rawObjectives
+          : [
+              `Explain the core idea of ${found.lesson.title}`,
+              `Describe a practical example or use case in ${course.skill}`,
+              `Identify key rules or pitfalls to watch out for`,
+            ];
+
+      const langMeta = getLanguageMeta(language);
+      let evaluation = null;
+      let isDemo = false;
+
+      if (!isSarvamConfigured()) {
+        isDemo = true;
+        const wordCount = transcriptText.split(/\s+/).filter(Boolean).length;
+        evaluation = {
+          objectives: objectives.map((obj, idx) => ({
+            objective: obj,
+            covered: idx === 0 || wordCount >= (idx + 1) * 5,
+            misconception:
+              idx === 0 || wordCount >= (idx + 1) * 5
+                ? ''
+                : `[Demo Mode] Mention a concrete example or rule covering "${obj}".`,
+          })),
+          followUpQuestion: `[Demo Mode] Can you walk through one quick real-world example of "${found.lesson.title}"?`,
+        };
+      } else {
+        const systemPrompt = `You are SkillSaathi evaluating a learner's spoken "Teach-Back" explanation of a lesson.
+Compare the learner's explanation against the 3 lesson objectives below.
+Return ONLY valid JSON with this exact schema:
+{
+  "objectives": [
+    {
+      "objective": "exact objective text",
+      "covered": true,
+      "misconception": "empty string if covered accurately, otherwise a brief 1-sentence note on what was missed or misunderstood"
+    }
+  ],
+  "followUpQuestion": "One targeted follow-up question in ${langMeta.name} (${langMeta.nativeName}) to deepen understanding"
+}
+Include exactly 3 items in "objectives" matching the 3 lesson objectives.`;
+
+        const completion = await generateChatCompletion({
+          model: config.models.tutor,
+          temperature: 0.35,
+          maxTokens: 900,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: `Lesson: ${found.lesson.title} (${course.skill}, ${course.level})\nObjectives:\n1. ${objectives[0]}\n2. ${objectives[1]}\n3. ${objectives[2]}\n\nLearner's Teach-Back Explanation:\n${transcriptText}`,
+            },
+          ],
+        });
+
+        const parsed = extractJson(completion.content);
+        if (Array.isArray(parsed?.objectives) && parsed.objectives.length > 0) {
+          evaluation = {
+            objectives: objectives.map((obj, idx) => {
+              const item = parsed.objectives[idx] || {};
+              return {
+                objective: obj,
+                covered: Boolean(item.covered),
+                misconception:
+                  typeof item.misconception === 'string' ? item.misconception.trim() : '',
+              };
+            }),
+            followUpQuestion:
+              typeof parsed.followUpQuestion === 'string' && parsed.followUpQuestion.trim()
+                ? parsed.followUpQuestion.trim()
+                : `How would you apply ${found.lesson.title} in a real project?`,
+          };
+        } else {
+          throw new SarvamApiError('Invalid Teach-Back evaluation format from AI', 502);
+        }
+      }
+
+      store.recordDailyActivity(req.sessionId, { minutes: 5 });
+      res.json({
+        transcript: transcriptText,
+        objectives: evaluation.objectives,
+        followUpQuestion: evaluation.followUpQuestion,
+        isDemo,
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  }
+);
 
 router.post('/quiz/generate', quizGenLimiter, async (req, res) => {
   try {
@@ -722,6 +1208,37 @@ router.post('/voice/tts', ttsLimiter, async (req, res) => {
       languageCode,
       speaker,
       pace,
+    });
+
+    res.json({ ...result, isDemo: false });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/vision/extract', visionLimiter, handleVisionUpload, async (req, res) => {
+  try {
+    if (!req.file || req.file.size < 100) {
+      return res.status(400).json({ error: 'Valid image or PDF file is required.' });
+    }
+    const languageCode = req.body?.languageCode || 'en-IN';
+    if (!isSupportedLanguage(languageCode)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    if (!isSarvamConfigured()) {
+      return res.status(503).json({
+        error: 'Sarvam Vision (Document AI) requires SARVAM_API_KEY in .env.',
+        code: 'SarvamConfigError',
+        isDemo: true,
+      });
+    }
+
+    const result = await extractTextWithVision({
+      buffer: req.file.buffer,
+      mimetype: req.file.mimetype,
+      filename: req.file.originalname || 'doubt.png',
+      languageCode,
     });
 
     res.json({ ...result, isDemo: false });

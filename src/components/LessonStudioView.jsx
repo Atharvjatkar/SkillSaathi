@@ -12,8 +12,13 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  HelpCircle,
+  Eye,
 } from 'lucide-react';
 import { api, createAudioFromBase64 } from '../api/client.js';
+import AskTutorModal from './AskTutorModal.jsx';
+import VisualizerModal from './VisualizerModal.jsx';
+import TeachBackPanel from './TeachBackPanel.jsx';
 
 const STAGGER_OFFSETS = [
   'lg:-translate-x-5',
@@ -54,6 +59,8 @@ export default function LessonStudioView({
   const [showHint, setShowHint] = useState(false);
   const [showObjectives, setShowObjectives] = useState(false);
   const [mcqAnswers, setMcqAnswers] = useState({});
+  const [askModal, setAskModal] = useState(null);
+  const [visualizerOpen, setVisualizerOpen] = useState(false);
 
   // Bulbul TTS state
   const [ttsState, setTtsState] = useState('idle'); // idle | loading | playing
@@ -462,7 +469,7 @@ export default function LessonStudioView({
                     </div>
                   ))}
 
-                  {/* Bulbul Listen Controls */}
+                  {/* Bulbul Listen + Visualize It Controls */}
                   <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
@@ -479,6 +486,15 @@ export default function LessonStudioView({
                         <Play className="w-4 h-4 fill-ink" />
                       )}
                       {ttsState === 'playing' ? 'Stop' : 'Listen'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setVisualizerOpen(true)}
+                      className="tactile-btn bg-sky text-ink px-4 py-2.5 text-sm font-extrabold inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      <Eye className="w-4 h-4" />
+                      Visualize It
                     </button>
 
                     <div className="inline-flex items-center gap-1 bg-[#F2F3FA] border-3 border-ink rounded-2xl p-1 shadow-[0_3px_0_#17123A]">
@@ -591,6 +607,23 @@ export default function LessonStudioView({
                         {checkingExercise && <Loader2 className="w-4 h-4 animate-spin" />}
                         Check my answer
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAskModal({
+                            kind: 'exercise',
+                            problem: currentContent.exercise.prompt,
+                            learnerAnswer: exerciseInput,
+                            errorText: exerciseFeedback,
+                            revealAnswerAllowed: true,
+                          })
+                        }
+                        className="tactile-btn bg-sky text-ink px-4 py-2.5 text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <HelpCircle className="w-4 h-4" />
+                        Ask Tutor
+                      </button>
                     </div>
 
                     {exerciseFeedback && (
@@ -610,8 +643,29 @@ export default function LessonStudioView({
                       const answered = chosen !== undefined;
                       return (
                         <div key={qIdx} className="space-y-2">
-                          <div className="text-sm font-bold text-ink">
-                            {qIdx + 1}. {q.question}
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="text-sm font-bold text-ink">
+                              {qIdx + 1}. {q.question}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAskModal({
+                                  kind: 'quiz',
+                                  problem: `${q.question}\nOptions: ${q.options.join(' | ')}`,
+                                  learnerAnswer: answered ? q.options[chosen] : '',
+                                  errorText:
+                                    answered && chosen !== q.correctIndex
+                                      ? `Selected "${q.options[chosen]}" (incorrect)`
+                                      : '',
+                                  revealAnswerAllowed: answered,
+                                })
+                              }
+                              className="tactile-btn bg-sky text-ink px-3 py-1 text-xs font-extrabold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              <HelpCircle className="w-3.5 h-3.5" />
+                              Ask Tutor
+                            </button>
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             {q.options.map((opt, oIdx) => {
@@ -666,9 +720,48 @@ export default function LessonStudioView({
                 </div>
               </div>
             )}
+
+            {/* Teach-Back Voice Check */}
+            {!loadingLesson && currentContent && (
+              <TeachBackPanel
+                courseId={course.id}
+                lessonId={currentLesson.id}
+                objectives={currentContent.objectives || []}
+                language={language}
+                sarvamConfigured={sarvamConfigured}
+                onSubmitTeachBack={api.submitTeachBack}
+                onAskFollowUp={(followUp) => {
+                  sendQuickTutor(followUp);
+                }}
+              />
+            )}
           </>
         )}
       </section>
+
+      <AskTutorModal
+        open={Boolean(askModal)}
+        onClose={() => setAskModal(null)}
+        courseId={course.id}
+        lessonId={currentLesson?.id || null}
+        kind={askModal?.kind || 'exercise'}
+        problem={askModal?.problem || ''}
+        learnerAnswer={askModal?.learnerAnswer || ''}
+        errorText={askModal?.errorText || ''}
+        revealAnswerAllowed={Boolean(askModal?.revealAnswerAllowed)}
+        language={language}
+        onFetchHint={api.askTutorHint}
+      />
+
+      <VisualizerModal
+        open={visualizerOpen}
+        onClose={() => setVisualizerOpen(false)}
+        defaultTopic={`${course.skill} ${currentLesson?.title || ''}`}
+        language={language}
+        sarvamConfigured={sarvamConfigured}
+        onGenerateScene={api.generateVisualization}
+        onSpeakText={(text, lang) => api.synthesizeSpeech({ text, languageCode: lang })}
+      />
 
       {/* RIGHT COLUMN: Stuck? Just ask. Voice Tutor */}
       <aside

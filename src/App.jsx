@@ -20,6 +20,7 @@ export default function App() {
   const [prefilledSkill, setPrefilledSkill] = useState('');
   const [isGeneratingCourse, setIsGeneratingCourse] = useState(false);
   const [builderError, setBuilderError] = useState('');
+  const [externalQuiz, setExternalQuiz] = useState(null);
 
   useEffect(() => {
     refreshState();
@@ -236,6 +237,11 @@ export default function App() {
               language={language}
               sarvamConfigured={state.sarvamConfigured}
               onNewMessages={handleNewTutorMessages}
+              onRoadmapUpdated={(nextState) => setState(nextState)}
+              onOpenCreatedQuiz={(quizObj) => {
+                setExternalQuiz(quizObj);
+                setActiveTab('quiz');
+              }}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>
@@ -251,6 +257,8 @@ export default function App() {
               stats={state.stats}
               achievements={state.achievements}
               language={language}
+              externalQuiz={externalQuiz}
+              onClearExternalQuiz={() => setExternalQuiz(null)}
               onQuizSubmitted={(nextState) => setState(nextState)}
               onDeleteCourse={handleDeleteCourse}
               onOpenCourse={handleOpenCourse}

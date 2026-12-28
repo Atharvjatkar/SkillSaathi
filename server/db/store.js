@@ -201,6 +201,77 @@ export function deleteCourse(sessionId, courseId) {
   return res.changes > 0;
 }
 
+export function updateCourseModules(sessionId, courseId, newModules) {
+  const existing = getCourseById(sessionId, courseId);
+  if (!existing) return null;
+  const normalizedModules = normalizeModules(courseId, newModules);
+  db.prepare(`UPDATE courses SET modules_json = ? WHERE id = ? AND session_id = ?`).run(
+    JSON.stringify(normalizedModules),
+    courseId,
+    sessionId
+  );
+  return getCourseById(sessionId, courseId);
+}
+
+export function getWeakTopics(sessionId, courseId) {
+  const course = getCourseById(sessionId, courseId);
+  if (!course) return null;
+
+  const progressRows = db
+    .prepare(`SELECT * FROM lesson_progress WHERE session_id = ? AND course_id = ?`)
+    .all(sessionId, courseId);
+  const progressMap = new Map(progressRows.map((r) => [r.lesson_id, r]));
+
+  const incompleteLessons = [];
+  const lowScoreLessons = [];
+  for (const mod of course.modules) {
+    for (const lesson of mod.lessons) {
+      const p = progressMap.get(lesson.id);
+      if (!p || !p.completed) {
+        incompleteLessons.push({ id: lesson.id, title: lesson.title, module: mod.title });
+      } else if (p.knowledge_score !== null && p.knowledge_score < 70) {
+        lowScoreLessons.push({
+          id: lesson.id,
+          title: lesson.title,
+          knowledgeScore: p.knowledge_score,
+        });
+      }
+    }
+  }
+
+  const attempts = db
+    .prepare(
+      `SELECT title, questions_json, answers_json, percentage, created_at
+       FROM quiz_attempts WHERE session_id = ? AND course_id = ?
+       ORDER BY created_at DESC LIMIT 10`
+    )
+    .all(sessionId, courseId);
+
+  const missedQuestions = [];
+  for (const a of attempts) {
+    const questions = JSON.parse(a.questions_json || '[]');
+    const answers = JSON.parse(a.answers_json || '[]');
+    questions.forEach((q, idx) => {
+      if (answers[idx] !== q.correctIndex) {
+        missedQuestions.push({
+          quizTitle: a.title,
+          question: q.question,
+          explanation: q.explanation,
+        });
+      }
+    });
+  }
+
+  return {
+    courseTitle: course.title,
+    skill: course.skill,
+    incompleteLessons: incompleteLessons.slice(0, 5),
+    lowScoreLessons,
+    missedQuestions: missedQuestions.slice(0, 6),
+    recentQuizScores: attempts.map((a) => ({ title: a.title, percentage: a.percentage })),
+  };
+}
+
 export function findLessonInCourse(course, lessonId) {
   for (const mod of course.modules) {
     const found = mod.lessons.find((l) => l.id === lessonId);

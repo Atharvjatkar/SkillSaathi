@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Award,
   Sparkles,
@@ -9,8 +9,10 @@ import {
   RotateCcw,
   Trash2,
   Trophy,
+  HelpCircle,
 } from 'lucide-react';
 import { api } from '../api/client.js';
+import AskTutorModal from './AskTutorModal.jsx';
 
 export default function QuizArenaView({
   course,
@@ -20,6 +22,8 @@ export default function QuizArenaView({
   stats,
   achievements = [],
   language,
+  externalQuiz = null,
+  onClearExternalQuiz,
   onQuizSubmitted,
   onDeleteCourse,
   onOpenCourse,
@@ -35,6 +39,18 @@ export default function QuizArenaView({
   const [result, setResult] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [askModalOpen, setAskModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (externalQuiz && Array.isArray(externalQuiz.questions) && externalQuiz.questions.length > 0) {
+      setActiveQuiz(externalQuiz);
+      setCurrentIdx(0);
+      setAnswers({});
+      setRevealed({});
+      setResult(null);
+      onClearExternalQuiz?.();
+    }
+  }, [externalQuiz, onClearExternalQuiz]);
 
   if (!course) {
     return (
@@ -232,9 +248,19 @@ export default function QuizArenaView({
             />
           </div>
 
-          <h2 className="text-xl sm:text-2xl font-extrabold text-ink leading-snug">
-            {currentQuestion.question}
-          </h2>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <h2 className="text-xl sm:text-2xl font-extrabold text-ink leading-snug">
+              {currentQuestion.question}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setAskModalOpen(true)}
+              className="tactile-btn bg-sky text-ink px-3.5 py-2 text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <HelpCircle className="w-4 h-4" />
+              Ask Tutor
+            </button>
+          </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {currentQuestion.options.map((opt, oIdx) => {
@@ -408,6 +434,28 @@ export default function QuizArenaView({
           )}
         </div>
       </div>
+
+      {activeQuiz && currentQuestion && (
+        <AskTutorModal
+          open={askModalOpen}
+          onClose={() => setAskModalOpen(false)}
+          courseId={course.id}
+          lessonId={null}
+          kind="quiz"
+          problem={`${currentQuestion.question}\nOptions: ${currentQuestion.options.join(' | ')}`}
+          learnerAnswer={
+            answers[currentIdx] !== undefined ? currentQuestion.options[answers[currentIdx]] : ''
+          }
+          errorText={
+            revealed[currentIdx] && answers[currentIdx] !== currentQuestion.correctIndex
+              ? `Selected "${currentQuestion.options[answers[currentIdx]]}" (incorrect)`
+              : ''
+          }
+          revealAnswerAllowed={Boolean(revealed[currentIdx])}
+          language={language}
+          onFetchHint={api.askTutorHint}
+        />
+      )}
     </div>
   );
 }

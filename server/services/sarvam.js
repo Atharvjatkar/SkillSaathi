@@ -78,6 +78,149 @@ export async function generateChatCompletion({
 }
 
 /**
+ * Call Sarvam Chat Completions with OpenAI-compatible tool definitions.
+ */
+export async function generateToolChatCompletion({
+  messages,
+  tools,
+  toolChoice = 'auto',
+  model = config.models.tutor,
+  temperature = 0.5,
+  maxTokens = 1200,
+}) {
+  const apiKey = requireKey();
+
+  const response = await fetch(`${config.sarvamBaseUrl}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'api-subscription-key': apiKey,
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      tools,
+      tool_choice: toolChoice,
+      temperature,
+      max_tokens: maxTokens,
+    }),
+  });
+
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errMsg =
+      payload?.error?.message ||
+      payload?.detail ||
+      payload?.message ||
+      `Sarvam Chat API failed with status ${response.status}`;
+    throw new SarvamApiError(errMsg, response.status);
+  }
+
+  const message = payload?.choices?.[0]?.message;
+  if (!message) {
+    throw new SarvamApiError('Sarvam Chat API returned no choice message', 502);
+  }
+
+  return {
+    message,
+    finishReason: payload?.choices?.[0]?.finish_reason || 'stop',
+    model: payload.model || model,
+  };
+}
+
+/**
+ * Extract text from an image or PDF using Sarvam Vision (Document AI /doc-ai/v1/job/parse).
+ */
+export async function extractTextWithVision({
+  buffer,
+  mimetype = 'image/png',
+  filename = 'doubt.png',
+  languageCode = 'en-IN',
+}) {
+  const apiKey = requireKey();
+  const langMeta = getLanguageMeta(languageCode);
+
+  const form = new FormData();
+  const blob = new Blob([buffer], { type: mimetype || 'image/png' });
+  form.append('file', blob, filename || 'doubt.png');
+  form.append('language', langMeta.code);
+  form.append('output_format', 'json');
+  form.append('model', 'sarvam-vision-v1');
+
+  const startRes = await fetch(`${config.sarvamBaseUrl}/doc-ai/v1/job/parse`, {
+    method: 'POST',
+    headers: {
+      'api-subscription-key': apiKey,
+    },
+    body: form,
+  });
+
+  const startPayload = await startRes.json().catch(() => ({}));
+  if (!startRes.ok || !startPayload?.job_id) {
+    const errMsg =
+      startPayload?.error?.message ||
+      startPayload?.detail ||
+      startPayload?.message ||
+      `Sarvam Vision parse failed with status ${startRes.status}`;
+    throw new SarvamApiError(errMsg, startRes.status || 502);
+  }
+
+  const jobId = startPayload.job_id;
+  const terminalStatuses = new Set(['completed', 'partially_completed', 'failed', 'rejected']);
+  let finalStatus = startPayload.status || 'pending';
+
+  // Poll up to ~30 seconds (25 attempts x 1200ms)
+  for (let i = 0; i < 25; i += 1) {
+    if (terminalStatuses.has(finalStatus)) break;
+    await new Promise((r) => setTimeout(r, 1200));
+
+    const statusRes = await fetch(
+      `${config.sarvamBaseUrl}/doc-ai/v1/job/${encodeURIComponent(jobId)}/status`,
+      { headers: { 'api-subscription-key': apiKey } }
+    );
+    const statusData = await statusRes.json().catch(() => ({}));
+    if (statusRes.ok && statusData?.status) {
+      finalStatus = statusData.status;
+    }
+  }
+
+  if (finalStatus !== 'completed' && finalStatus !== 'partially_completed') {
+    throw new SarvamApiError(`Sarvam Vision job ended with status: ${finalStatus}`, 502);
+  }
+
+  const resultsRes = await fetch(
+    `${config.sarvamBaseUrl}/doc-ai/v1/job/${encodeURIComponent(jobId)}/results`,
+    { headers: { 'api-subscription-key': apiKey } }
+  );
+  const resultsPayload = await resultsRes.json().catch(() => ({}));
+  if (!resultsRes.ok) {
+    throw new SarvamApiError(`Failed to fetch Sarvam Vision results (${resultsRes.status})`, 502);
+  }
+
+  const docs = resultsPayload?.documents || [];
+  const extractedLines = [];
+  for (const doc of docs) {
+    for (const page of doc?.pages || []) {
+      const blocks = [...(page?.blocks || [])].sort(
+        (a, b) => (a?.reading_order || 0) - (b?.reading_order || 0)
+      );
+      for (const blk of blocks) {
+        if (blk?.text && typeof blk.text === 'string') {
+          extractedLines.push(blk.text.trim());
+        }
+      }
+    }
+  }
+
+  return {
+    text: extractedLines.join('\n').trim(),
+    jobId,
+    status: finalStatus,
+    model: 'sarvam-vision-v1',
+  };
+}
+
+/**
  * Parse JSON reliably from LLM output (handles markdown code fences or leading/trailing text).
  */
 export function extractJson(rawText) {
