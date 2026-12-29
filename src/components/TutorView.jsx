@@ -37,6 +37,8 @@ export default function TutorView({
 }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
+  const [pendingUserMsg, setPendingUserMsg] = useState(null);
   const [micState, setMicState] = useState('idle'); // idle | listening | processing | speaking
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [autoSpeak, setAutoSpeak] = useState(false);
@@ -67,7 +69,7 @@ export default function TutorView({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, sending, pendingRoadmap, generatedQuiz]);
+  }, [messages.length, sending, streamingText, pendingRoadmap, generatedQuiz]);
 
   useEffect(() => {
     return () => {
@@ -123,30 +125,54 @@ export default function TutorView({
     setInput('');
     setNotice('');
     setSending(true);
+    setStreamingText('');
+    setPendingUserMsg({
+      id: `temp_${Date.now()}`,
+      role: 'user',
+      content: finalMsg,
+    });
     try {
-      const res = await api.sendTutorMessage({
-        courseId: course.id,
-        lessonId: currentLesson?.id || null,
-        message: finalMsg,
-        language,
-        visionContext,
-      });
+      let acc = '';
+      const res = await api.streamTutorMessage(
+        {
+          courseId: course.id,
+          lessonId: currentLesson?.id || null,
+          message: finalMsg,
+          language,
+          visionContext,
+        },
+        {
+          onMeta: ({ userMessage }) => {
+            if (userMessage) setPendingUserMsg(userMessage);
+          },
+          onDelta: (chunk) => {
+            acc += chunk;
+            setStreamingText(acc);
+          },
+        }
+      );
       setVisionContext('');
       setVisionFilename('');
-      onNewMessages(course.id, [res.userMessage, res.assistantMessage]);
-      if (Array.isArray(res.toolEvents) && res.toolEvents.length > 0) {
+      setPendingUserMsg(null);
+      setStreamingText('');
+      if (res?.userMessage && res?.assistantMessage) {
+        onNewMessages(course.id, [res.userMessage, res.assistantMessage]);
+      }
+      if (Array.isArray(res?.toolEvents) && res.toolEvents.length > 0) {
         setLastToolEvents(res.toolEvents);
       }
-      if (res.createdQuiz) {
+      if (res?.createdQuiz) {
         setGeneratedQuiz(res.createdQuiz);
       }
-      if (res.pendingRoadmapUpdate) {
+      if (res?.pendingRoadmapUpdate) {
         setPendingRoadmap(res.pendingRoadmapUpdate);
       }
-      if (autoSpeak && sarvamConfigured) {
+      if (autoSpeak && sarvamConfigured && res?.assistantMessage?.content) {
         speakText(res.assistantMessage.content, res.assistantMessage.id);
       }
     } catch (err) {
+      setPendingUserMsg(null);
+      setStreamingText('');
       setNotice(err.message);
     } finally {
       setSending(false);
@@ -505,7 +531,24 @@ export default function TutorView({
             </div>
           )}
 
-          {sending && (
+          {pendingUserMsg && (
+            <div className="flex justify-end">
+              <div className="max-w-[85%] rounded-2xl border-3 border-ink px-4 py-3 text-sm font-medium leading-relaxed shadow-[0_4px_0_#17123A] bg-sky text-ink">
+                {pendingUserMsg.content}
+              </div>
+            </div>
+          )}
+
+          {streamingText && (
+            <div className="flex justify-start">
+              <div className="max-w-[85%] rounded-2xl border-3 border-ink px-4 py-3 text-sm font-medium leading-relaxed shadow-[0_4px_0_#17123A] bg-[#F6F7FC] text-ink">
+                <MarkdownText text={streamingText} />
+                <span className="inline-block w-2 h-4 ml-1 align-middle bg-violet animate-pulse" aria-hidden="true" />
+              </div>
+            </div>
+          )}
+
+          {sending && !streamingText && (
             <div className="inline-flex items-center gap-2 rounded-2xl border-2 border-ink bg-yellow/30 px-4 py-2.5 text-xs font-extrabold text-ink">
               <Loader2 className="w-4 h-4 animate-spin" />
               Thinking...

@@ -78,6 +78,83 @@ export async function generateChatCompletion({
 }
 
 /**
+ * Stream Sarvam LLM Chat Completions (`stream: true`) via Server-Sent Events.
+ */
+export async function streamChatCompletion({
+  messages,
+  model = config.models.tutor,
+  temperature = 0.55,
+  maxTokens = 1100,
+  onDelta,
+  signal,
+}) {
+  const apiKey = requireKey();
+
+  const response = await fetch(`${config.sarvamBaseUrl}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'api-subscription-key': apiKey,
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+      stream: true,
+    }),
+    signal,
+  });
+
+  if (!response.ok || !response.body) {
+    const payload = await response.json().catch(() => ({}));
+    const errMsg =
+      payload?.error?.message ||
+      payload?.detail ||
+      payload?.message ||
+      `Sarvam Stream API failed with status ${response.status}`;
+    throw new SarvamApiError(errMsg, response.status, payload);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) continue;
+      const dataStr = line.slice(5).trim();
+      if (dataStr === '[DONE]') continue;
+      try {
+        const chunk = JSON.parse(dataStr);
+        const delta = chunk?.choices?.[0]?.delta?.content;
+        if (typeof delta === 'string' && delta.length > 0) {
+          fullText += delta;
+          onDelta?.(delta);
+        }
+      } catch {
+        // Ignore partial or heartbeat lines
+      }
+    }
+  }
+
+  if (!fullText.trim()) {
+    throw new SarvamApiError('Sarvam Stream API returned an empty response', 502);
+  }
+
+  return { content: fullText, model };
+}
+
+/**
  * Call Sarvam Chat Completions with OpenAI-compatible tool definitions.
  */
 export async function generateToolChatCompletion({

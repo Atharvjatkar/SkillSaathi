@@ -77,6 +77,7 @@ export default function LessonStudioView({
   const [tutorQuestion, setTutorQuestion] = useState('');
   const [tutorNotice, setTutorNotice] = useState('');
   const [tutorBusy, setTutorBusy] = useState(false);
+  const [streamingQuickReply, setStreamingQuickReply] = useState('');
   const [pendingReplyAudio, setPendingReplyAudio] = useState(null); // { audioBase64, mimeType }
   const mediaRecorderRef = useRef(null);
   const mediaStreamRef = useRef(null);
@@ -297,17 +298,30 @@ export default function LessonStudioView({
     setTutorQuestion('');
     setTutorNotice('');
     setPendingReplyAudio(null);
+    setStreamingQuickReply('');
     setTutorBusy(true);
     try {
-      const res = await api.sendTutorMessage({
-        courseId: course.id,
-        lessonId: currentLesson?.id || null,
-        message: clean,
-        language,
-      });
-      onNewTutorMessages(course.id, [res.userMessage, res.assistantMessage]);
+      let acc = '';
+      const res = await api.streamTutorMessage(
+        {
+          courseId: course.id,
+          lessonId: currentLesson?.id || null,
+          message: clean,
+          language,
+        },
+        {
+          onDelta: (chunk) => {
+            acc += chunk;
+            setStreamingQuickReply(acc);
+          },
+        }
+      );
+      setStreamingQuickReply('');
+      if (res?.userMessage && res?.assistantMessage) {
+        onNewTutorMessages(course.id, [res.userMessage, res.assistantMessage]);
+      }
 
-      if (sarvamConfigured && res.assistantMessage?.content) {
+      if (sarvamConfigured && res?.assistantMessage?.content) {
         try {
           const tts = await api.synthesizeSpeech({
             text: res.assistantMessage.content,
@@ -322,6 +336,7 @@ export default function LessonStudioView({
         }
       }
     } catch (err) {
+      setStreamingQuickReply('');
       setTutorNotice(`Tutor reply failed: ${err?.message || 'could not reach the tutor.'}`);
     } finally {
       setTutorBusy(false);
@@ -992,27 +1007,31 @@ export default function LessonStudioView({
           </button>
         )}
 
-        {latestReply && (
+        {(streamingQuickReply || latestReply) && (
           <div className="rounded-2xl bg-[#F6F7FC] border-2 border-ink p-3.5 text-left text-xs font-semibold text-ink leading-relaxed max-h-56 overflow-y-auto space-y-2">
-            <MarkdownText text={latestReply.content} />
-            <button
-              type="button"
-              onClick={() =>
-                onVisualize?.({
-                  sourceType: 'tutor',
-                  sourceId: latestReply.id || `tutor_${currentLesson?.id || 'reply'}`,
-                  title: `Tutor: ${currentLesson?.title || course.skill}`,
-                  skill: course.skill,
-                  level: course.level,
-                  content: latestReply.content,
-                  targetLanguage: 'auto',
-                })
-              }
-              className="tactile-btn bg-sky text-ink px-2.5 py-1 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Eye className="w-3 h-3" />
-              Visualize It
-            </button>
+            <MarkdownText text={streamingQuickReply || latestReply.content} />
+            {streamingQuickReply ? (
+              <span className="inline-block w-1.5 h-3.5 bg-violet animate-pulse" aria-hidden="true" />
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  onVisualize?.({
+                    sourceType: 'tutor',
+                    sourceId: latestReply.id || `tutor_${currentLesson?.id || 'reply'}`,
+                    title: `Tutor: ${currentLesson?.title || course.skill}`,
+                    skill: course.skill,
+                    level: course.level,
+                    content: latestReply.content,
+                    targetLanguage: 'auto',
+                  })
+                }
+                className="tactile-btn bg-sky text-ink px-2.5 py-1 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Eye className="w-3 h-3" />
+                Visualize It
+              </button>
+            )}
           </div>
         )}
 

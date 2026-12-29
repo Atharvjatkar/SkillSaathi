@@ -16,6 +16,7 @@ import {
   generateToolChatCompletion,
   SarvamApiError,
   SarvamConfigError,
+  streamChatCompletion,
   synthesizeSpeech,
   transcribeAudio,
 } from '../services/sarvam.js';
@@ -830,6 +831,257 @@ Respond in ${langMeta.name} (${langMeta.nativeName}) using clear, simple explana
       createdQuiz,
       pendingRoadmapUpdate,
     });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/tutor/chat/stream', tutorLimiter, async (req, res) => {
+  try {
+    const {
+      courseId,
+      lessonId = null,
+      message,
+      language = 'en-IN',
+      visionContext = '',
+    } = req.body || {};
+
+    if (!isValidId(courseId)) {
+      return res.status(400).json({ error: 'Valid courseId is required.' });
+    }
+    if (lessonId !== null && !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Invalid lessonId.' });
+    }
+    if (!message || typeof message !== 'string' || !message.trim() || message.trim().length > 1500) {
+      return res.status(400).json({ error: 'Message must be between 1 and 1,500 characters.' });
+    }
+    if (visionContext !== undefined && typeof visionContext !== 'string') {
+      return res.status(400).json({ error: 'Invalid visionContext.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
+
+    const found = lessonId ? store.findLessonInCourse(course, lessonId) : null;
+    if (lessonId && !found) {
+      return res.status(404).json({ error: 'Lesson not found in this course.' });
+    }
+
+    const langMeta = getLanguageMeta(language);
+    const cleanMsg = message.trim();
+    const cleanVision = String(visionContext || '').trim().slice(0, 3000);
+    const storedUserText = cleanVision
+      ? `${cleanMsg}\n\n[Attached image text]: ${cleanVision}`
+      : cleanMsg;
+
+    const history = store.getTutorMessages(req.sessionId, courseId, 12);
+    const userMsg = store.addTutorMessage(req.sessionId, {
+      courseId,
+      lessonId,
+      role: 'user',
+      content: storedUserText,
+      language: langMeta.code,
+    });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const sendEvent = (event, data) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    const emitChunkedText = async (text) => {
+      const tokens = String(text || '').match(/\S+\s*/g) || [String(text || '')];
+      for (let i = 0; i < tokens.length; i += 3) {
+        if (ac.signal.aborted) break;
+        sendEvent('delta', { text: tokens.slice(i, i + 3).join('') });
+        await new Promise((r) => setTimeout(r, 14));
+      }
+    };
+
+    sendEvent('meta', { userMessage: userMsg });
+
+    let replyText = '';
+    let isDemo = false;
+    let usedModel = config.models.tutor;
+    const toolEvents = [];
+    let createdQuiz = null;
+    let pendingRoadmapUpdate = null;
+
+    try {
+      if (!isSarvamConfigured()) {
+        isDemo = true;
+        usedModel = 'demo-mode';
+        const lower = cleanMsg.toLowerCase();
+
+        if (/weak|struggl|mistake|score|review/.test(lower)) {
+          const out = await executeTutorTool({
+            sessionId: req.sessionId,
+            courseId,
+            name: 'get_weak_topics',
+            args: {},
+            language: langMeta.code,
+            sarvamConfigured: false,
+          });
+          toolEvents.push({ name: 'get_weak_topics', summary: out.result.summary });
+          replyText = `[Demo Mode] I checked your progress in ${course.skill}: ${out.result.summary}`;
+        } else if (/quiz|test me|practice questions/.test(lower)) {
+          const out = await executeTutorTool({
+            sessionId: req.sessionId,
+            courseId,
+            name: 'create_quiz',
+            args: { numQuestions: 3 },
+            language: langMeta.code,
+            sarvamConfigured: false,
+          });
+          createdQuiz = out.createdQuiz || null;
+          toolEvents.push({ name: 'create_quiz', summary: `Created "${out.result.title}"` });
+          replyText = `[Demo Mode] I generated a ${out.result.questionCount}-question practice quiz ("${out.result.title}"). Open it below when ready!`;
+        } else if (/roadmap|update path|adjust.*plan|add.*lesson|change.*plan/.test(lower)) {
+          const out = await executeTutorTool({
+            sessionId: req.sessionId,
+            courseId,
+            name: 'update_roadmap',
+            args: { reason: cleanMsg, action: 'add_review' },
+            language: langMeta.code,
+            sarvamConfigured: false,
+          });
+          pendingRoadmapUpdate = out.pendingRoadmapUpdate || null;
+          toolEvents.push({ name: 'update_roadmap', summary: 'Proposed roadmap update (awaiting confirmation)' });
+          replyText = `[Demo Mode] I prepared a roadmap update proposal: ${out.result.summary} Please confirm below if you want me to apply it.`;
+        } else {
+          const demo = buildDemoTutorReply({
+            message: storedUserText,
+            course,
+            lesson: found?.lesson,
+            language: langMeta.code,
+          });
+          replyText = demo.reply;
+        }
+        await emitChunkedText(replyText);
+      } else {
+        const systemPrompt = `You are SkillSaathi, a friendly, patient personal AI tutor helping a ${course.level} learner master ${course.skill}.
+Learner's goal: ${course.goal}.
+${found ? `Current lesson: "${found.lesson.title}" (${found.lesson.summary}).` : ''}
+You have server tools:
+- get_weak_topics: inspect missed quiz questions, low quiz scores, and incomplete lessons.
+- create_quiz: build a targeted 3-4 question practice quiz on weak or requested topics.
+- update_roadmap: propose adding review/practice lessons or reordering focus. It does NOT save changes until the learner confirms; always ask the learner to confirm before any roadmap change takes effect.
+Respond in ${langMeta.name} (${langMeta.nativeName}) using clear, simple explanations.`;
+
+        const chatMessages = [
+          { role: 'system', content: systemPrompt },
+          ...history.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content,
+          })),
+          { role: 'user', content: storedUserText },
+        ];
+
+        const mightNeedTool = /(weak|struggl|mistake|score|progress|quiz|test me|practice|roadmap|path|adjust|add lesson|schedule|plan)/i.test(cleanMsg);
+        if (mightNeedTool) {
+          for (let round = 0; round < 2; round += 1) {
+            const completion = await generateToolChatCompletion({
+              model: config.models.tutor,
+              tools: TUTOR_TOOLS,
+              toolChoice: 'auto',
+              temperature: 0.55,
+              maxTokens: 1100,
+              messages: chatMessages,
+            });
+            const msg = completion.message;
+            const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+            if (calls.length === 0) {
+              if (msg.content) {
+                replyText = msg.content.trim();
+                await emitChunkedText(replyText);
+              }
+              break;
+            }
+            chatMessages.push({
+              role: 'assistant',
+              content: msg.content || null,
+              tool_calls: calls,
+            });
+            for (const tc of calls) {
+              const fnName = tc?.function?.name;
+              const fnArgs = tc?.function?.arguments;
+              const out = await executeTutorTool({
+                sessionId: req.sessionId,
+                courseId,
+                name: fnName,
+                args: fnArgs,
+                language: langMeta.code,
+                sarvamConfigured: true,
+              });
+              if (out.createdQuiz) createdQuiz = out.createdQuiz;
+              if (out.pendingRoadmapUpdate) pendingRoadmapUpdate = out.pendingRoadmapUpdate;
+              toolEvents.push({
+                name: fnName,
+                summary: out.result?.summary || out.result?.title || 'Executed tool',
+              });
+              chatMessages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                content: JSON.stringify(out.result),
+              });
+            }
+          }
+        }
+
+        if (!replyText) {
+          const streamed = await streamChatCompletion({
+            model: config.models.tutor,
+            temperature: 0.55,
+            maxTokens: 1100,
+            messages: chatMessages,
+            signal: ac.signal,
+            onDelta: (delta) => sendEvent('delta', { text: delta }),
+          });
+          replyText = streamed.content;
+        }
+      }
+
+      const assistantMsg = store.addTutorMessage(req.sessionId, {
+        courseId,
+        lessonId,
+        role: 'assistant',
+        content: replyText,
+        language: langMeta.code,
+        isDemo,
+      });
+
+      store.recordDailyActivity(req.sessionId, { minutes: 2 });
+      sendEvent('done', {
+        userMessage: userMsg,
+        assistantMessage: assistantMsg,
+        model: usedModel,
+        isDemo,
+        toolEvents,
+        createdQuiz,
+        pendingRoadmapUpdate,
+      });
+      res.end();
+    } catch (streamErr) {
+      if (!res.writableEnded) {
+        sendEvent('error', { error: sanitizeLogMessage(streamErr?.message) || 'Tutor stream failed.' });
+        res.end();
+      }
+    }
   } catch (err) {
     handleApiError(res, err);
   }

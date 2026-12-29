@@ -77,6 +77,55 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  streamTutorMessage: async (payload, { onMeta, onDelta, onDone } = {}) => {
+    const res = await fetch('/api/tutor/chat/stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok || !res.body) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Tutor stream failed (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResult = null;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || '';
+
+      for (const block of blocks) {
+        let eventName = 'message';
+        const dataLines = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) continue;
+        const parsed = JSON.parse(dataLines.join('\n'));
+        if (eventName === 'meta') onMeta?.(parsed);
+        else if (eventName === 'delta') onDelta?.(parsed.text || '');
+        else if (eventName === 'done') {
+          finalResult = parsed;
+          onDone?.(parsed);
+        } else if (eventName === 'error') {
+          throw new Error(parsed.error || 'Tutor stream error');
+        }
+      }
+    }
+
+    return finalResult;
+  },
+
   generateQuiz: (payload) =>
     request('/quiz/generate', {
       method: 'POST',
