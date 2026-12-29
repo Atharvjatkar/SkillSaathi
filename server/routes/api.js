@@ -39,6 +39,10 @@ import {
   generateCourseFromNotes,
 } from '../services/notesCourse.js';
 import {
+  evaluateInterview,
+  generateInterviewQuestions,
+} from '../services/mockInterview.js';
+import {
   buildFlashcardsFromMistakes,
   computeNextReview,
   generateFlashcardsFromLesson,
@@ -2010,6 +2014,127 @@ router.post('/coding/hint', tutorLimiter, async (req, res) => {
     }
 
     res.json({ hint, level: hintLevel, label: labels[hintLevel], isDemo });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/interview/start', courseGenLimiter, async (req, res) => {
+  try {
+    const {
+      courseId = null,
+      topic = '',
+      level = 'Beginner',
+      count = 4,
+      language = 'en-IN',
+    } = req.body || {};
+    if (courseId !== null && !isValidId(courseId)) {
+      return res.status(400).json({ error: 'Invalid courseId.' });
+    }
+    const cleanTopic = String(topic || '').trim().slice(0, 120);
+    if (cleanTopic.length < 2) {
+      return res.status(400).json({ error: 'Topic must be at least 2 characters.' });
+    }
+    const safeLevel = ALLOWED_LEVELS.has(level) ? level : 'Beginner';
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    let courseGoal = '';
+    if (courseId) {
+      const course = store.getCourseById(req.sessionId, courseId);
+      if (course) courseGoal = course.goal;
+    }
+
+    const gen = await generateInterviewQuestions({
+      topic: cleanTopic,
+      level: safeLevel,
+      goal: courseGoal,
+      count,
+      language,
+      sarvamConfigured: isSarvamConfigured(),
+    });
+
+    const interview = store.createMockInterview(req.sessionId, {
+      courseId,
+      topic: cleanTopic,
+      level: safeLevel,
+      language,
+      questions: gen.questions,
+    });
+
+    res.status(201).json({ interview, isDemo: gen.isDemo, state: store.getAppState(req.sessionId) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/interview/:interviewId/answer', (req, res) => {
+  try {
+    const { interviewId } = req.params;
+    const { questionIndex, answerText = '' } = req.body || {};
+    if (!isValidId(interviewId)) {
+      return res.status(400).json({ error: 'Invalid interviewId.' });
+    }
+    const idx = Number(questionIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx > 10) {
+      return res.status(400).json({ error: 'Invalid questionIndex.' });
+    }
+    if (typeof answerText !== 'string' || answerText.length > 4000) {
+      return res.status(400).json({ error: 'Answer must be <= 4,000 characters.' });
+    }
+    const updated = store.saveMockInterviewAnswer(req.sessionId, interviewId, {
+      questionIndex: idx,
+      answerText,
+    });
+    if (!updated) {
+      return res.status(404).json({ error: 'Mock interview not found.' });
+    }
+    res.json({ interview: updated });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/interview/:interviewId/finish', tutorLimiter, async (req, res) => {
+  try {
+    const { interviewId } = req.params;
+    if (!isValidId(interviewId)) {
+      return res.status(400).json({ error: 'Invalid interviewId.' });
+    }
+    const interview = store.getMockInterviewById(req.sessionId, interviewId);
+    if (!interview) {
+      return res.status(404).json({ error: 'Mock interview not found.' });
+    }
+
+    const lang = req.body?.language && isSupportedLanguage(req.body.language)
+      ? req.body.language
+      : interview.language;
+
+    const normalizedAnswers = (interview.questions || []).map((q, i) => {
+      const found = (interview.answers || []).find((a) => a.questionIndex === i);
+      return { index: i, answer: found?.answerText || '' };
+    });
+
+    const evalRes = await evaluateInterview({
+      topic: interview.topic,
+      level: interview.level,
+      questions: interview.questions,
+      answers: normalizedAnswers,
+      language: lang,
+      sarvamConfigured: isSarvamConfigured(),
+    });
+
+    const completed = store.completeMockInterview(req.sessionId, interviewId, {
+      score: evalRes.score,
+      feedback: evalRes.feedback,
+    });
+
+    res.json({
+      interview: completed,
+      isDemo: evalRes.isDemo,
+      state: store.getAppState(req.sessionId),
+    });
   } catch (err) {
     handleApiError(res, err);
   }

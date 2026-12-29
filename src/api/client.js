@@ -260,6 +260,27 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  startMockInterview: (payload) =>
+    request('/interview/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  submitInterviewAnswer: (interviewId, payload) =>
+    request(`/interview/${interviewId}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  finishMockInterview: (interviewId, payload = {}) =>
+    request(`/interview/${interviewId}/finish`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function createAudioFromBase64(base64, mimeType = 'audio/wav') {

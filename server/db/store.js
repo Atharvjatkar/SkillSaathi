@@ -160,6 +160,22 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_coding_session ON coding_submissions(session_id, problem_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS mock_interviews (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    course_id TEXT,
+    topic TEXT NOT NULL,
+    level TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'en-IN',
+    questions_json TEXT NOT NULL,
+    answers_json TEXT NOT NULL DEFAULT '[]',
+    feedback_json TEXT,
+    score INTEGER,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_mock_interviews_session ON mock_interviews(session_id, created_at);
 `);
 
 function todayIsoDate() {
@@ -725,6 +741,7 @@ export function getAppState(sessionId) {
     achievements,
     flashcards: listFlashcards(sessionId),
     codingSubmissions: listCodingSubmissions(sessionId),
+    mockInterviews: listMockInterviews(sessionId),
   };
 }
 
@@ -860,4 +877,76 @@ export function saveCodingSubmission(sessionId, { problemId, language, code, pas
     totalCount: Math.max(0, Number(totalCount) || 0),
     createdAt: now,
   };
+}
+
+function mapInterviewRow(row) {
+  return {
+    id: row.id,
+    courseId: row.course_id || null,
+    topic: row.topic,
+    level: row.level,
+    language: row.language,
+    questions: JSON.parse(row.questions_json || '[]'),
+    answers: JSON.parse(row.answers_json || '[]'),
+    feedback: row.feedback_json ? JSON.parse(row.feedback_json) : null,
+    score: row.score === null || row.score === undefined ? null : Number(row.score),
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+export function listMockInterviews(sessionId) {
+  return db
+    .prepare(`SELECT * FROM mock_interviews WHERE session_id = ? ORDER BY created_at DESC LIMIT 20`)
+    .all(sessionId)
+    .map(mapInterviewRow);
+}
+
+export function getMockInterviewById(sessionId, interviewId) {
+  const row = db
+    .prepare(`SELECT * FROM mock_interviews WHERE id = ? AND session_id = ?`)
+    .get(interviewId, sessionId);
+  return row ? mapInterviewRow(row) : null;
+}
+
+export function createMockInterview(sessionId, { courseId = null, topic, level, language, questions }) {
+  const id = uid('intv');
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO mock_interviews (id, session_id, course_id, topic, level, language, questions_json, answers_json, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'active', ?)`
+  ).run(id, sessionId, courseId, topic, level, language, JSON.stringify(questions || []), now);
+  return getMockInterviewById(sessionId, id);
+}
+
+export function saveMockInterviewAnswer(sessionId, interviewId, { questionIndex, answerText }) {
+  const interview = getMockInterviewById(sessionId, interviewId);
+  if (!interview) return null;
+  const nextAnswers = [...interview.answers.filter((a) => a.questionIndex !== questionIndex)];
+  nextAnswers.push({
+    questionIndex,
+    answerText: String(answerText || '').trim().slice(0, 4000),
+    answeredAt: new Date().toISOString(),
+  });
+  nextAnswers.sort((a, b) => a.questionIndex - b.questionIndex);
+
+  db.prepare(`UPDATE mock_interviews SET answers_json = ? WHERE id = ? AND session_id = ?`).run(
+    JSON.stringify(nextAnswers),
+    interviewId,
+    sessionId
+  );
+  return getMockInterviewById(sessionId, interviewId);
+}
+
+export function completeMockInterview(sessionId, interviewId, { score, feedback }) {
+  db.prepare(
+    `UPDATE mock_interviews SET score = ?, feedback_json = ?, status = 'completed' WHERE id = ? AND session_id = ?`
+  ).run(
+    Math.min(100, Math.max(0, Math.round(Number(score) || 0))),
+    JSON.stringify(feedback || {}),
+    interviewId,
+    sessionId
+  );
+  recordDailyActivity(sessionId, { minutes: 5 });
+  return getMockInterviewById(sessionId, interviewId);
 }

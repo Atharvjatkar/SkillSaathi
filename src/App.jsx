@@ -10,6 +10,7 @@ import TutorView from './components/TutorView.jsx';
 import QuizArenaView from './components/QuizArenaView.jsx';
 import FlashcardsView from './components/FlashcardsView.jsx';
 import CodingPracticeView from './components/CodingPracticeView.jsx';
+import MockInterviewView from './components/MockInterviewView.jsx';
 import MobileBottomNav from './components/MobileBottomNav.jsx';
 import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
@@ -361,6 +362,18 @@ export default function App() {
             />
           </div>
         )}
+
+        {activeTab === 'interview' && (
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6">
+            <MockInterviewView
+              course={activeCourse}
+              mockInterviews={state.mockInterviews || []}
+              language={language}
+              sarvamConfigured={state.sarvamConfigured}
+              onStateUpdated={mergeAppState}
+            />
+          </div>
+        )}
       </main>
 
       <MobileBottomNav
@@ -373,6 +386,7 @@ export default function App() {
           { id: 'quiz', label: 'Quiz' },
           { id: 'cards', label: 'Cards' },
           { id: 'code', label: 'Code' },
+          { id: 'interview', label: 'Interview' },
         ]}
       />
 
