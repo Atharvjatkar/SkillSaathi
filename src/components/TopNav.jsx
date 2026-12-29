@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Globe, X } from 'lucide-react';
+import { Globe, User, X } from 'lucide-react';
 
 const NAV_LINKS = [
   { id: 'home', label: 'Home' },
@@ -18,6 +18,7 @@ export default function TopNav({
   language,
   onChangeLanguage,
   sarvamConfigured,
+  user = null,
 }) {
   const [showStatusInfo, setShowStatusInfo] = useState(false);
 
@@ -72,6 +73,22 @@ export default function TopNav({
               ))}
             </select>
           </label>
+
+          {/* Account / Login Pill */}
+          <button
+            type="button"
+            onClick={() => onSelectTab('auth')}
+            className={`px-3 py-1.5 rounded-full text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer border-2 border-ink shadow-[0_2px_0_#17123A] transition-colors ${
+              activeTab === 'auth'
+                ? 'bg-yellow text-ink'
+                : user
+                  ? 'bg-sky text-ink'
+                  : 'bg-surface text-ink hover:bg-yellow'
+            }`}
+          >
+            <User className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate max-w-[90px]">{user ? user.name.split(' ')[0] : 'Log in'}</span>
+          </button>
 
           {/* Demo / Live Mode Pill */}
           <div className="relative">

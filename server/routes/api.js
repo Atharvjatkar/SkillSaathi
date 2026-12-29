@@ -43,6 +43,13 @@ import {
   generateInterviewQuestions,
 } from '../services/mockInterview.js';
 import {
+  hashPassword,
+  mintFreshGuestSession,
+  normalizeEmail,
+  signAndSetSessionCookie,
+  verifyPassword,
+} from '../services/auth.js';
+import {
   buildFlashcardsFromMistakes,
   computeNextReview,
   generateFlashcardsFromLesson,
@@ -235,6 +242,12 @@ const visionLimiter = createRateLimiter({
   maxPerSession: 8,
   maxPerIp: 16,
   name: 'vision_extract',
+});
+const authLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxPerSession: 20,
+  maxPerIp: 30,
+  name: 'auth',
 });
 
 function sanitizeLogMessage(msg) {
@@ -2134,6 +2147,120 @@ router.post('/interview/:interviewId/finish', tutorLimiter, async (req, res) => 
       interview: completed,
       isDemo: evalRes.isDemo,
       state: store.getAppState(req.sessionId),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/auth/signup', authLimiter, (req, res) => {
+  try {
+    const { name, email, password } = req.body || {};
+    const cleanName = String(name || '').trim().slice(0, 80);
+    if (cleanName.length < 2) {
+      return res.status(400).json({ error: 'Name must be at least 2 characters.' });
+    }
+    const cleanEmail = normalizeEmail(email);
+    const existing = store.getUserByEmailWithHash(cleanEmail);
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+    if (store.getUserBySession(req.sessionId)) {
+      return res.status(409).json({ error: 'This session is already linked to a signed-in account.' });
+    }
+
+    const passwordHash = hashPassword(password);
+    // Bind current guest session ID so all existing courses, progress, quizzes, flashcards & code stay intact
+    const user = store.createUser({
+      email: cleanEmail,
+      name: cleanName,
+      passwordHash,
+      primarySessionId: req.sessionId,
+    });
+    signAndSetSessionCookie(res, req, req.sessionId);
+
+    res.status(201).json({
+      user,
+      state: store.getAppState(req.sessionId),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/auth/login', authLimiter, (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const cleanEmail = normalizeEmail(email);
+    const found = store.getUserByEmailWithHash(cleanEmail);
+    if (!found || !verifyPassword(password, found.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+
+    signAndSetSessionCookie(res, req, found.primarySessionId);
+    const user = {
+      id: found.id,
+      email: found.email,
+      name: found.name,
+      createdAt: found.createdAt,
+    };
+    res.json({
+      user,
+      state: {
+        ...store.getAppState(found.primarySessionId),
+        sarvamConfigured: isSarvamConfigured(),
+        languages: SUPPORTED_LANGUAGES,
+      },
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/auth/logout', (req, res) => {
+  try {
+    const guestSid = mintFreshGuestSession(res, req);
+    res.json({
+      ok: true,
+      user: null,
+      state: {
+        ...store.getAppState(guestSid),
+        sarvamConfigured: isSarvamConfigured(),
+        languages: SUPPORTED_LANGUAGES,
+      },
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.get('/account/export', (req, res) => {
+  try {
+    const bundle = store.exportSessionData(req.sessionId);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="skillsaathi-export.json"');
+    res.send(JSON.stringify(bundle, null, 2));
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.delete('/account', (req, res) => {
+  try {
+    const confirm = String(req.body?.confirm || '').trim();
+    if (confirm !== 'DELETE') {
+      return res.status(400).json({ error: 'Please type DELETE to confirm account & data deletion.' });
+    }
+    store.deleteAccountAndData(req.sessionId);
+    const guestSid = mintFreshGuestSession(res, req);
+    res.json({
+      ok: true,
+      user: null,
+      state: {
+        ...store.getAppState(guestSid),
+        sarvamConfigured: isSarvamConfigured(),
+        languages: SUPPORTED_LANGUAGES,
+      },
     });
   } catch (err) {
     handleApiError(res, err);

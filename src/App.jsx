@@ -11,6 +11,7 @@ import QuizArenaView from './components/QuizArenaView.jsx';
 import FlashcardsView from './components/FlashcardsView.jsx';
 import CodingPracticeView from './components/CodingPracticeView.jsx';
 import MockInterviewView from './components/MockInterviewView.jsx';
+import AuthView from './components/AuthView.jsx';
 import MobileBottomNav from './components/MobileBottomNav.jsx';
 import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
@@ -196,6 +197,23 @@ export default function App() {
     return res;
   }
 
+  function handleAuthSuccess(res) {
+    if (res?.state) {
+      mergeAppState(res.state);
+      const nextCourses = res.state.courses || [];
+      const stillExists = nextCourses.some((c) => c.id === activeCourseId);
+      if (!stillExists) {
+        const first = nextCourses[0] || null;
+        setActiveCourseId(first?.id || null);
+        setActiveLessonId(first?.modules?.[0]?.lessons?.[0]?.id || null);
+        if (first?.language) setLanguage(first.language);
+      }
+    }
+    if (res?.user) {
+      setActiveTab('home');
+    }
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-violet text-white">
@@ -238,6 +256,7 @@ export default function App() {
         language={language}
         onChangeLanguage={handleChangeLanguage}
         sarvamConfigured={state.sarvamConfigured}
+        user={state.user || null}
       />
 
       <main className="flex-1 w-full pb-24 desk:pb-0">
@@ -371,6 +390,17 @@ export default function App() {
               language={language}
               sarvamConfigured={state.sarvamConfigured}
               onStateUpdated={mergeAppState}
+            />
+          </div>
+        )}
+
+        {activeTab === 'auth' && (
+          <div className="max-w-3xl mx-auto px-4 sm:px-6 py-6">
+            <AuthView
+              user={state.user || null}
+              stats={state.stats}
+              onAuthSuccess={handleAuthSuccess}
+              onContinueGuest={() => setActiveTab('home')}
             />
           </div>
         )}

@@ -176,6 +176,16 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_mock_interviews_session ON mock_interviews(session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    primary_session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_users_session ON users(primary_session_id);
 `);
 
 function todayIsoDate() {
@@ -742,6 +752,7 @@ export function getAppState(sessionId) {
     flashcards: listFlashcards(sessionId),
     codingSubmissions: listCodingSubmissions(sessionId),
     mockInterviews: listMockInterviews(sessionId),
+    user: getUserBySession(sessionId),
   };
 }
 
@@ -949,4 +960,91 @@ export function completeMockInterview(sessionId, interviewId, { score, feedback 
   );
   recordDailyActivity(sessionId, { minutes: 5 });
   return getMockInterviewById(sessionId, interviewId);
+}
+
+export function getUserBySession(sessionId) {
+  const row = db
+    .prepare(`SELECT id, email, name, created_at FROM users WHERE primary_session_id = ?`)
+    .get(sessionId);
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    createdAt: row.created_at,
+  };
+}
+
+export function getUserByEmailWithHash(email) {
+  const row = db
+    .prepare(`SELECT * FROM users WHERE email = ?`)
+    .get(email);
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    passwordHash: row.password_hash,
+    primarySessionId: row.primary_session_id,
+    createdAt: row.created_at,
+  };
+}
+
+export function createUser({ email, name, passwordHash, primarySessionId }) {
+  const id = uid('usr');
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO users (id, email, name, password_hash, primary_session_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(id, email, name, passwordHash, primarySessionId, now);
+  return { id, email, name, createdAt: now };
+}
+
+export function exportSessionData(sessionId) {
+  const state = getAppState(sessionId);
+  const dailyLogs = db
+    .prepare(`SELECT date, minutes_studied, lessons_completed, quizzes_taken FROM daily_logs WHERE session_id = ? ORDER BY date DESC`)
+    .all(sessionId);
+  return {
+    exportedAt: new Date().toISOString(),
+    app: 'SkillSaathi',
+    user: state.user,
+    stats: state.stats,
+    achievements: state.achievements,
+    courses: state.courses,
+    lessonContents: state.lessonContents,
+    lessonProgress: state.lessonProgress,
+    quizAttempts: state.quizAttempts,
+    tutorByCourse: state.tutorByCourse,
+    flashcards: state.flashcards,
+    codingSubmissions: state.codingSubmissions,
+    mockInterviews: state.mockInterviews,
+    dailyLogs,
+  };
+}
+
+export function deleteAccountAndData(sessionId) {
+  const tables = [
+    'courses',
+    'lesson_contents',
+    'lesson_progress',
+    'quiz_attempts',
+    'tutor_messages',
+    'daily_logs',
+    'visualization_cache',
+    'flashcards',
+    'coding_submissions',
+    'mock_interviews',
+  ];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const table of tables) {
+      db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sessionId);
+    }
+    db.prepare(`DELETE FROM users WHERE primary_session_id = ?`).run(sessionId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
