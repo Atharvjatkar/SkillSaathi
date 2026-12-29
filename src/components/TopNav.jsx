@@ -32,8 +32,8 @@ export default function TopNav({
         </button>
 
         {/* Nav Links + Language Switcher + Mode Pill */}
-        <div className="flex flex-wrap items-center justify-start sm:justify-end gap-2 sm:gap-4 min-w-0 max-w-full">
-          <nav aria-label="Main navigation" className="flex flex-wrap items-center gap-1 sm:gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-4 min-w-0 max-w-full">
+          <nav aria-label="Main navigation" className="hidden desk:flex flex-wrap items-center gap-1 sm:gap-2">
             {NAV_LINKS.map((item) => {
               const active = activeTab === item.id;
               return (

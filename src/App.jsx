@@ -9,6 +9,7 @@ import LessonStudioView from './components/LessonStudioView.jsx';
 import TutorView from './components/TutorView.jsx';
 import QuizArenaView from './components/QuizArenaView.jsx';
 import FlashcardsView from './components/FlashcardsView.jsx';
+import MobileBottomNav from './components/MobileBottomNav.jsx';
 import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
 export default function App() {
@@ -237,7 +238,7 @@ export default function App() {
         sarvamConfigured={state.sarvamConfigured}
       />
 
-      <main className="flex-1 w-full">
+      <main className="flex-1 w-full pb-24 desk:pb-0">
         {activeTab === 'home' && (
           <HomeView
             state={state}
@@ -349,6 +350,11 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <MobileBottomNav
+        activeTab={activeTab === 'builder' ? 'home' : activeTab}
+        onSelectTab={setActiveTab}
+      />
 
       <VisualizerModal
         open={Boolean(visualizerRequest)}
