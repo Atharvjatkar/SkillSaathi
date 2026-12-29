@@ -9,6 +9,7 @@ import LessonStudioView from './components/LessonStudioView.jsx';
 import TutorView from './components/TutorView.jsx';
 import QuizArenaView from './components/QuizArenaView.jsx';
 import FlashcardsView from './components/FlashcardsView.jsx';
+import CodingPracticeView from './components/CodingPracticeView.jsx';
 import MobileBottomNav from './components/MobileBottomNav.jsx';
 import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
@@ -349,11 +350,30 @@ export default function App() {
             />
           </div>
         )}
+
+        {activeTab === 'code' && (
+          <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
+            <CodingPracticeView
+              codingSubmissions={state.codingSubmissions || []}
+              language={language}
+              sarvamConfigured={state.sarvamConfigured}
+              onSubmissionSaved={mergeAppState}
+            />
+          </div>
+        )}
       </main>
 
       <MobileBottomNav
         activeTab={activeTab === 'builder' ? 'home' : activeTab}
         onSelectTab={setActiveTab}
+        items={[
+          { id: 'home', label: 'Home' },
+          { id: 'learn', label: 'Learn' },
+          { id: 'tutor', label: 'Tutor' },
+          { id: 'quiz', label: 'Quiz' },
+          { id: 'cards', label: 'Cards' },
+          { id: 'code', label: 'Code' },
+        ]}
       />
 
       <VisualizerModal

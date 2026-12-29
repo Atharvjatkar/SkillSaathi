@@ -246,6 +246,20 @@ export const api = {
 
   deleteFlashcard: (cardId) =>
     request(`/flashcards/${cardId}`, { method: 'DELETE' }),
+
+  saveCodingSubmission: (payload) =>
+    request('/coding/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  askCodingHint: (payload) =>
+    request('/coding/hint', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 };
 
 export function createAudioFromBase64(base64, mimeType = 'audio/wav') {

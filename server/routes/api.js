@@ -1921,6 +1921,100 @@ router.delete('/flashcards/:cardId', (req, res) => {
   }
 });
 
+// Browser Coding Practice: persists browser Web Worker test outcomes without ever executing user code on server
+router.post('/coding/submit', (req, res) => {
+  try {
+    const { problemId, codeLanguage = 'python', code = '', passed = false, passedCount = 0, totalCount = 0 } = req.body || {};
+    if (!isValidId(problemId)) {
+      return res.status(400).json({ error: 'Invalid problemId.' });
+    }
+    if (codeLanguage !== 'python' && codeLanguage !== 'javascript') {
+      return res.status(400).json({ error: 'codeLanguage must be python or javascript.' });
+    }
+    if (typeof code !== 'string' || code.length > 12000) {
+      return res.status(400).json({ error: 'Code exceeds 12,000 characters.' });
+    }
+    const submission = store.saveCodingSubmission(req.sessionId, {
+      problemId,
+      language: codeLanguage,
+      code,
+      passed: Boolean(passed),
+      passedCount,
+      totalCount,
+    });
+    res.status(201).json({ submission, state: store.getAppState(req.sessionId) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/coding/hint', tutorLimiter, async (req, res) => {
+  try {
+    const {
+      problemTitle = '',
+      problemPrompt = '',
+      codeLanguage = 'python',
+      code = '',
+      errorText = '',
+      level = 1,
+      language = 'en-IN',
+    } = req.body || {};
+    if (!problemPrompt || typeof problemPrompt !== 'string' || problemPrompt.length > 2500) {
+      return res.status(400).json({ error: 'Problem description is required.' });
+    }
+    if (typeof code !== 'string' || code.length > 8000) {
+      return res.status(400).json({ error: 'Code exceeds 8,000 characters.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const hintLevel = Math.min(3, Math.max(1, Math.round(Number(level) || 1)));
+    const labels = { 1: 'Nudge', 2: 'Approach', 3: 'Solution' };
+    const langMeta = getLanguageMeta(language);
+    let hint = '';
+    let isDemo = false;
+
+    if (!isSarvamConfigured()) {
+      isDemo = true;
+      if (hintLevel === 1) {
+        hint = `[Demo Mode — Nudge] Look closely at the edge cases in "${problemTitle || 'this problem'}" (empty input, negatives, or boundary values) in your ${codeLanguage} function.`;
+      } else if (hintLevel === 2) {
+        hint = `[Demo Mode — Approach] Trace a small example by hand, track what state variable or map you need, and return the exact expected type (${codeLanguage}).`;
+      } else {
+        hint = `[Demo Mode — Solution] Ensure your function initializes its accumulator cleanly, loops through inputs handling edge cases first, and returns the result rather than printing it.`;
+      }
+    } else {
+      const levelGuide =
+        hintLevel === 1
+          ? 'Give ONLY a short Level 1 Nudge (1-2 sentences) pointing out what to check or notice.'
+          : hintLevel === 2
+            ? 'Give ONLY a Level 2 Approach (2-4 concise steps) explaining the algorithm without full code.'
+            : `Give a Level 3 Solution with a clean ${codeLanguage} implementation and brief explanation.`;
+      const completion = await generateChatCompletion({
+        model: config.models.tutor,
+        temperature: 0.4,
+        maxTokens: 700,
+        messages: [
+          {
+            role: 'system',
+            content: `You are SkillSaathi's coding mentor helping with a ${codeLanguage} problem. ${levelGuide} Respond in ${langMeta.name} (${langMeta.nativeName}).`,
+          },
+          {
+            role: 'user',
+            content: `Problem: ${problemTitle}\n${problemPrompt}\n\nUser's ${codeLanguage} code:\n${code || '(empty)'}\n\nTest output/error:\n${String(errorText || '').slice(0, 1000) || '(none)'}`,
+          },
+        ],
+      });
+      hint = completion.content;
+    }
+
+    res.json({ hint, level: hintLevel, label: labels[hintLevel], isDemo });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
 router.post('/vision/extract', visionLimiter, handleVisionUpload, async (req, res) => {
   try {
     if (!req.file || req.file.size < 100) {

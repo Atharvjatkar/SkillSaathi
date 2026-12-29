@@ -147,6 +147,19 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_flashcards_session ON flashcards(session_id, due_at);
+
+  CREATE TABLE IF NOT EXISTS coding_submissions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    problem_id TEXT NOT NULL,
+    language TEXT NOT NULL,
+    code TEXT NOT NULL,
+    passed INTEGER NOT NULL DEFAULT 0,
+    passed_count INTEGER NOT NULL DEFAULT 0,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_coding_session ON coding_submissions(session_id, problem_id, created_at);
 `);
 
 function todayIsoDate() {
@@ -711,6 +724,7 @@ export function getAppState(sessionId) {
     },
     achievements,
     flashcards: listFlashcards(sessionId),
+    codingSubmissions: listCodingSubmissions(sessionId),
   };
 }
 
@@ -796,4 +810,54 @@ export function deleteFlashcard(sessionId, cardId) {
     .prepare(`DELETE FROM flashcards WHERE id = ? AND session_id = ?`)
     .run(cardId, sessionId);
   return info.changes > 0;
+}
+
+export function listCodingSubmissions(sessionId) {
+  return db
+    .prepare(
+      `SELECT id, problem_id, language, code, passed, passed_count, total_count, created_at
+       FROM coding_submissions WHERE session_id = ? ORDER BY created_at DESC LIMIT 300`
+    )
+    .all(sessionId)
+    .map((row) => ({
+      id: row.id,
+      problemId: row.problem_id,
+      language: row.language,
+      code: row.code,
+      passed: Boolean(row.passed),
+      passedCount: Number(row.passed_count) || 0,
+      totalCount: Number(row.total_count) || 0,
+      createdAt: row.created_at,
+    }));
+}
+
+export function saveCodingSubmission(sessionId, { problemId, language, code, passed, passedCount, totalCount }) {
+  const id = uid('code');
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO coding_submissions (id, session_id, problem_id, language, code, passed, passed_count, total_count, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    sessionId,
+    problemId,
+    language,
+    String(code || '').slice(0, 12000),
+    passed ? 1 : 0,
+    Math.max(0, Number(passedCount) || 0),
+    Math.max(0, Number(totalCount) || 0),
+    now
+  );
+  if (passed) {
+    recordDailyActivity(sessionId, { minutes: 3 });
+  }
+  return {
+    id,
+    problemId,
+    language,
+    passed: Boolean(passed),
+    passedCount: Math.max(0, Number(passedCount) || 0),
+    totalCount: Math.max(0, Number(totalCount) || 0),
+    createdAt: now,
+  };
 }
