@@ -6,6 +6,7 @@ const NAV_LINKS = [
   { id: 'learn', label: 'Learn' },
   { id: 'tutor', label: 'Tutor' },
   { id: 'quiz', label: 'Quiz' },
+  { id: 'cards', label: 'Cards' },
 ];
 
 export default function TopNav({

@@ -8,6 +8,7 @@ import CourseBuilderView from './components/CourseBuilderView.jsx';
 import LessonStudioView from './components/LessonStudioView.jsx';
 import TutorView from './components/TutorView.jsx';
 import QuizArenaView from './components/QuizArenaView.jsx';
+import FlashcardsView from './components/FlashcardsView.jsx';
 import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
 export default function App() {
@@ -150,6 +151,30 @@ export default function App() {
     }));
   }
 
+  async function handleGenerateFlashcardsFromLesson(courseId, lessonId) {
+    const res = await api.generateLessonFlashcards({ courseId, lessonId, language });
+    mergeAppState(res.state);
+    return res;
+  }
+
+  async function handleReviewFlashcard(cardId, rating) {
+    const res = await api.reviewFlashcard(cardId, rating);
+    mergeAppState(res.state);
+    return res;
+  }
+
+  async function handleCreateManualFlashcard(payload) {
+    const res = await api.createManualFlashcard({ ...payload, language });
+    mergeAppState(res.state);
+    return res;
+  }
+
+  async function handleDeleteFlashcard(cardId) {
+    const res = await api.deleteFlashcard(cardId);
+    mergeAppState(res.state);
+    return res;
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-violet text-white">
@@ -240,6 +265,7 @@ export default function App() {
                 setActiveTab('tutor');
               }}
               onVisualize={handleOpenVisualizer}
+              onGenerateFlashcards={handleGenerateFlashcardsFromLesson}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>
@@ -281,6 +307,24 @@ export default function App() {
               onDeleteCourse={handleDeleteCourse}
               onOpenCourse={handleOpenCourse}
               onVisualize={handleOpenVisualizer}
+              onCreateCourse={() => setActiveTab('builder')}
+            />
+          </div>
+        )}
+
+        {activeTab === 'cards' && (
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 py-6">
+            <FlashcardsView
+              course={activeCourse}
+              courses={state.courses}
+              lessonProgress={state.lessonProgress}
+              flashcards={(state.flashcards || []).map((c) => c)}
+              language={language}
+              onRefreshFlashcards={refreshState}
+              onReviewCard={handleReviewFlashcard}
+              onGenerateFromLesson={handleGenerateFlashcardsFromLesson}
+              onCreateManualCard={handleCreateManualFlashcard}
+              onDeleteCard={handleDeleteFlashcard}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>

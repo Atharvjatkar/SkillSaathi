@@ -128,6 +128,25 @@ db.exec(`
     audio_base64 TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS flashcards (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    course_id TEXT,
+    lesson_id TEXT,
+    source TEXT NOT NULL DEFAULT 'manual',
+    front TEXT NOT NULL,
+    back TEXT NOT NULL,
+    hint TEXT DEFAULT '',
+    language TEXT NOT NULL DEFAULT 'en-IN',
+    ease REAL NOT NULL DEFAULT 2.5,
+    interval_days INTEGER NOT NULL DEFAULT 0,
+    repetitions INTEGER NOT NULL DEFAULT 0,
+    due_at TEXT NOT NULL,
+    last_reviewed_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_flashcards_session ON flashcards(session_id, due_at);
 `);
 
 function todayIsoDate() {
@@ -691,5 +710,90 @@ export function getAppState(sessionId) {
       dailyGoalMinutes,
     },
     achievements,
+    flashcards: listFlashcards(sessionId),
   };
+}
+
+function mapFlashcardRow(row) {
+  return {
+    id: row.id,
+    courseId: row.course_id || null,
+    lessonId: row.lesson_id || null,
+    source: row.source || 'manual',
+    front: row.front,
+    back: row.back,
+    hint: row.hint || '',
+    language: row.language || 'en-IN',
+    ease: Number(row.ease) || 2.5,
+    intervalDays: Number(row.interval_days) || 0,
+    repetitions: Number(row.repetitions) || 0,
+    dueAt: row.due_at,
+    lastReviewedAt: row.last_reviewed_at || null,
+    createdAt: row.created_at,
+  };
+}
+
+export function listFlashcards(sessionId) {
+  return db
+    .prepare(`SELECT * FROM flashcards WHERE session_id = ? ORDER BY due_at ASC, created_at DESC`)
+    .all(sessionId)
+    .map(mapFlashcardRow);
+}
+
+export function getFlashcardById(sessionId, cardId) {
+  const row = db
+    .prepare(`SELECT * FROM flashcards WHERE id = ? AND session_id = ?`)
+    .get(cardId, sessionId);
+  return row ? mapFlashcardRow(row) : null;
+}
+
+export function createFlashcards(sessionId, cards = []) {
+  const now = new Date().toISOString();
+  const stmt = db.prepare(
+    `INSERT INTO flashcards (id, session_id, course_id, lesson_id, source, front, back, hint, language, ease, interval_days, repetitions, due_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 2.5, 0, 0, ?, ?)`
+  );
+  const created = [];
+  for (const c of cards) {
+    const front = String(c.front || '').trim().slice(0, 300);
+    const back = String(c.back || '').trim().slice(0, 800);
+    if (!front || !back) continue;
+    const id = uid('fc');
+    const dueAt = c.dueAt || now;
+    stmt.run(
+      id,
+      sessionId,
+      c.courseId || null,
+      c.lessonId || null,
+      c.source || 'manual',
+      front,
+      back,
+      String(c.hint || '').trim().slice(0, 240),
+      c.language || 'en-IN',
+      dueAt,
+      now
+    );
+    created.push(getFlashcardById(sessionId, id));
+  }
+  return created;
+}
+
+export function updateFlashcardReview(sessionId, cardId, { ease, intervalDays, repetitions, dueAt }) {
+  const now = new Date().toISOString();
+  const info = db
+    .prepare(
+      `UPDATE flashcards
+       SET ease = ?, interval_days = ?, repetitions = ?, due_at = ?, last_reviewed_at = ?
+       WHERE id = ? AND session_id = ?`
+    )
+    .run(ease, intervalDays, repetitions, dueAt, now, cardId, sessionId);
+  if (!info.changes) return null;
+  return getFlashcardById(sessionId, cardId);
+}
+
+export function deleteFlashcard(sessionId, cardId) {
+  const info = db
+    .prepare(`DELETE FROM flashcards WHERE id = ? AND session_id = ?`)
+    .run(cardId, sessionId);
+  return info.changes > 0;
 }

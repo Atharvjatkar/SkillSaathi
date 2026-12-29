@@ -150,6 +150,32 @@ export const api = {
       body: form,
     });
   },
+
+  listFlashcards: () => request('/flashcards'),
+
+  generateLessonFlashcards: (payload) =>
+    request('/flashcards/generate-lesson', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  createManualFlashcard: (payload) =>
+    request('/flashcards', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  reviewFlashcard: (cardId, rating) =>
+    request(`/flashcards/${cardId}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rating }),
+    }),
+
+  deleteFlashcard: (cardId) =>
+    request(`/flashcards/${cardId}`, { method: 'DELETE' }),
 };
 
 export function createAudioFromBase64(base64, mimeType = 'audio/wav') {

@@ -14,6 +14,7 @@ import {
   ChevronUp,
   HelpCircle,
   Eye,
+  Layers,
 } from 'lucide-react';
 import { api, createAudioFromBase64 } from '../api/client.js';
 import AskTutorModal from './AskTutorModal.jsx';
@@ -50,9 +51,12 @@ export default function LessonStudioView({
   onNewTutorMessages,
   onAskTutor,
   onVisualize,
+  onGenerateFlashcards,
+  onOpenFlashcards,
   onCreateCourse,
 }) {
   const [loadingLesson, setLoadingLesson] = useState(false);
+  const [makingCards, setMakingCards] = useState(false);
   const [lessonError, setLessonError] = useState('');
   const [exerciseInput, setExerciseInput] = useState('');
   const [checkingExercise, setCheckingExercise] = useState(false);
@@ -571,6 +575,29 @@ export default function LessonStudioView({
                     <Eye className="w-3.5 h-3.5" />
                     Visualize It
                   </button>
+
+                  {onGenerateFlashcards && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!currentLesson || makingCards) return;
+                        setMakingCards(true);
+                        try {
+                          const res = await onGenerateFlashcards(course.id, currentLesson.id);
+                          setTtsNotice(`Created ${res?.cards?.length || 0} flashcards! Open Cards tab to review.`);
+                        } catch (err) {
+                          setTtsNotice(err.message);
+                        } finally {
+                          setMakingCards(false);
+                        }
+                      }}
+                      disabled={loadingLesson || !currentContent || makingCards}
+                      className="tactile-btn bg-surface text-ink px-3 py-1.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {makingCards ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Layers className="w-3.5 h-3.5" />}
+                      Flashcards
+                    </button>
+                  )}
 
                   <button
                     type="button"

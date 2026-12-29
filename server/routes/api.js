@@ -33,6 +33,12 @@ import {
   SECTION_ORDER,
 } from '../services/visualizer.js';
 import { executeTutorTool, TUTOR_TOOLS } from '../services/tutorTools.js';
+import {
+  buildFlashcardsFromMistakes,
+  computeNextReview,
+  generateFlashcardsFromLesson,
+  previewIntervals,
+} from '../services/flashcards.js';
 import * as store from '../db/store.js';
 
 const router = express.Router();
@@ -1316,7 +1322,20 @@ router.post('/quiz/submit', (req, res) => {
       language,
     });
 
-    res.json({ attempt, review, state: store.getAppState(req.sessionId) });
+    const mistakes = review.filter((r) => !r.isCorrect);
+    let createdFlashcardsCount = 0;
+    if (mistakes.length > 0) {
+      const fcPayloads = buildFlashcardsFromMistakes({ mistakes, language }).map((c) => ({
+        ...c,
+        courseId,
+        source: 'quiz_mistake',
+        language,
+      }));
+      const savedCards = store.createFlashcards(req.sessionId, fcPayloads);
+      createdFlashcardsCount = savedCards.length;
+    }
+
+    res.json({ attempt, review, createdFlashcardsCount, state: store.getAppState(req.sessionId) });
   } catch (err) {
     handleApiError(res, err);
   }
@@ -1412,6 +1431,147 @@ router.post('/voice/tts', ttsLimiter, async (req, res) => {
     });
 
     res.json({ ...result, cached: false, isDemo: false });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+function withCardMeta(card) {
+  return {
+    ...card,
+    isDue: new Date(card.dueAt).getTime() <= Date.now(),
+    previews: previewIntervals(card),
+  };
+}
+
+router.get('/flashcards', (req, res) => {
+  try {
+    const cards = store.listFlashcards(req.sessionId).map(withCardMeta);
+    const dueToday = cards.filter((c) => c.isDue);
+    const masteredCount = cards.filter((c) => c.repetitions >= 2 && c.intervalDays >= 4).length;
+    res.json({
+      cards,
+      dueToday,
+      stats: { total: cards.length, dueCount: dueToday.length, masteredCount },
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/flashcards', (req, res) => {
+  try {
+    const { courseId = null, lessonId = null, front, back, hint = '', language = 'en-IN' } = req.body || {};
+    if (courseId !== null && !isValidId(courseId)) {
+      return res.status(400).json({ error: 'Invalid courseId.' });
+    }
+    if (lessonId !== null && !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Invalid lessonId.' });
+    }
+    if (!front || typeof front !== 'string' || !front.trim() || front.trim().length > 300) {
+      return res.status(400).json({ error: 'Front text must be 1–300 characters.' });
+    }
+    if (!back || typeof back !== 'string' || !back.trim() || back.trim().length > 800) {
+      return res.status(400).json({ error: 'Back text must be 1–800 characters.' });
+    }
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const created = store.createFlashcards(req.sessionId, [
+      { courseId, lessonId, source: 'manual', front: front.trim(), back: back.trim(), hint, language },
+    ]);
+    res.status(201).json({
+      cards: created.map(withCardMeta),
+      state: store.getAppState(req.sessionId),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/flashcards/generate-lesson', lessonGenLimiter, async (req, res) => {
+  try {
+    const { courseId, lessonId, language } = req.body || {};
+    if (!isValidId(courseId) || !isValidId(lessonId)) {
+      return res.status(400).json({ error: 'Valid courseId and lessonId are required.' });
+    }
+    const course = store.getCourseById(req.sessionId, courseId);
+    if (!course) return res.status(404).json({ error: 'Course not found.' });
+    const found = store.findLessonInCourse(course, lessonId);
+    if (!found) return res.status(404).json({ error: 'Lesson not found.' });
+
+    const targetLang = language || course.language || 'en-IN';
+    if (!isSupportedLanguage(targetLang)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+
+    const content = store.getLessonContent(req.sessionId, lessonId) || {
+      objectives: [found.lesson.summary],
+      explanation: found.lesson.summary,
+      keyTakeaways: [found.lesson.summary],
+    };
+
+    const generated = await generateFlashcardsFromLesson({
+      course,
+      lesson: found.lesson,
+      content,
+      language: targetLang,
+      sarvamConfigured: isSarvamConfigured(),
+    });
+
+    const saved = store.createFlashcards(
+      req.sessionId,
+      generated.cards.map((c) => ({
+        ...c,
+        courseId,
+        lessonId,
+        source: 'lesson',
+        language: targetLang,
+      }))
+    );
+
+    res.status(201).json({
+      cards: saved.map(withCardMeta),
+      isDemo: generated.isDemo,
+      state: store.getAppState(req.sessionId),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/flashcards/:cardId/review', (req, res) => {
+  try {
+    const { cardId } = req.params;
+    const { rating } = req.body || {};
+    if (!isValidId(cardId)) {
+      return res.status(400).json({ error: 'Invalid cardId.' });
+    }
+    const card = store.getFlashcardById(req.sessionId, cardId);
+    if (!card) return res.status(404).json({ error: 'Flashcard not found.' });
+
+    const next = computeNextReview(card, rating);
+    const updated = store.updateFlashcardReview(req.sessionId, cardId, next);
+    store.recordDailyActivity(req.sessionId, { minutes: 1 });
+    res.json({
+      card: withCardMeta(updated),
+      state: store.getAppState(req.sessionId),
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.delete('/flashcards/:cardId', (req, res) => {
+  try {
+    const { cardId } = req.params;
+    if (!isValidId(cardId)) {
+      return res.status(400).json({ error: 'Invalid cardId.' });
+    }
+    const ok = store.deleteFlashcard(req.sessionId, cardId);
+    if (!ok) return res.status(404).json({ error: 'Flashcard not found.' });
+    res.json({ ok: true, state: store.getAppState(req.sessionId) });
   } catch (err) {
     handleApiError(res, err);
   }
