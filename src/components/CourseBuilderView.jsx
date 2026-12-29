@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Sparkles, Loader2, ArrowLeft, ArrowRight, Check } from 'lucide-react';
+import { Sparkles, Loader2, ArrowLeft, ArrowRight, Check, FileText } from 'lucide-react';
+import NotesCoursePanel from './NotesCoursePanel.jsx';
 
 const PRESET_SKILLS = [
   'Python',
@@ -23,9 +24,11 @@ export default function CourseBuilderView({
   defaultLanguage,
   initialSkill = '',
   onGenerate,
+  onGenerateFromNotes,
   isGenerating,
   error,
 }) {
+  const [mode, setMode] = useState('topic'); // topic | notes
   const [step, setStep] = useState(initialSkill ? 2 : 1);
   const [skill, setSkill] = useState(initialSkill || 'Python');
   const [level, setLevel] = useState('Beginner');
@@ -57,11 +60,49 @@ export default function CourseBuilderView({
           Build your learning quest
         </h1>
         <p className="text-sm sm:text-base font-semibold text-white/90">
-          3 quick steps to a personalised roadmap in your language.
+          {mode === 'topic'
+            ? '3 quick steps to a personalised roadmap in your language.'
+            : 'Paste notes or upload a PDF to turn study material into a quest.'}
         </p>
       </div>
 
-      {/* Stepper */}
+      {/* Mode Switch */}
+      <div className="flex items-center justify-center gap-2.5">
+        <button
+          type="button"
+          onClick={() => setMode('topic')}
+          className={`tactile-btn px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
+            mode === 'topic' ? 'bg-yellow text-ink' : 'bg-surface text-ink'
+          }`}
+        >
+          <Sparkles className="w-4 h-4" />
+          From Topic
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('notes')}
+          className={`tactile-btn px-4 py-2 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 cursor-pointer ${
+            mode === 'notes' ? 'bg-sky text-ink' : 'bg-surface text-ink'
+          }`}
+        >
+          <FileText className="w-4 h-4" />
+          From Notes / PDF
+        </button>
+      </div>
+
+      {mode === 'notes' && (
+        <NotesCoursePanel
+          languages={languages}
+          defaultLanguage={defaultLanguage}
+          onGenerateFromNotes={onGenerateFromNotes}
+          isGenerating={isGenerating}
+          error={error}
+        />
+      )}
+
+      {mode === 'topic' && (
+        <>
+          {/* Stepper */}
       <div className="flex items-center justify-center gap-2 sm:gap-3">
         {[
           { num: 1, label: 'Skill' },
@@ -266,6 +307,8 @@ export default function CourseBuilderView({
           </div>
         )}
       </form>
+        </>
+      )}
     </div>
   );
 }

@@ -90,6 +90,24 @@ export default function App() {
     }
   }
 
+  async function handleGenerateCourseFromNotes(payload) {
+    setIsGeneratingCourse(true);
+    setBuilderError('');
+    try {
+      const res = await api.generateCourseFromNotes(payload);
+      await refreshState();
+      setActiveCourseId(res.course.id);
+      setLanguage(res.course.language);
+      const firstLesson = res.course.modules?.[0]?.lessons?.[0]?.id || null;
+      setActiveLessonId(firstLesson);
+      setActiveTab('learn');
+    } catch (err) {
+      setBuilderError(err.message);
+    } finally {
+      setIsGeneratingCourse(false);
+    }
+  }
+
   async function handleDeleteCourse(courseId) {
     await api.deleteCourse(courseId);
     const updated = await api.getState();
@@ -240,6 +258,7 @@ export default function App() {
               defaultLanguage={language}
               initialSkill={prefilledSkill}
               onGenerate={handleGenerateCourse}
+              onGenerateFromNotes={handleGenerateCourseFromNotes}
               isGenerating={isGeneratingCourse}
               error={builderError}
             />

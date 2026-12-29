@@ -25,6 +25,27 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  generateCourseFromNotes: ({ notes = '', pdfFile = null, title = '', level = 'Beginner', dailyMinutes = 30, language = 'en-IN' }) => {
+    if (pdfFile) {
+      const form = new FormData();
+      form.append('file', pdfFile, pdfFile.name || 'notes.pdf');
+      if (notes) form.append('notes', notes);
+      if (title) form.append('title', title);
+      form.append('level', level);
+      form.append('dailyMinutes', String(dailyMinutes));
+      form.append('language', language);
+      return request('/courses/from-notes', {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return request('/courses/from-notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes, title, level, dailyMinutes, language }),
+    });
+  },
+
   deleteCourse: (courseId) =>
     request(`/courses/${courseId}`, { method: 'DELETE' }),
 

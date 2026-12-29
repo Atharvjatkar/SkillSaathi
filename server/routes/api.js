@@ -34,6 +34,10 @@ import {
 } from '../services/visualizer.js';
 import { executeTutorTool, TUTOR_TOOLS } from '../services/tutorTools.js';
 import {
+  extractTextFromUpload,
+  generateCourseFromNotes,
+} from '../services/notesCourse.js';
+import {
   buildFlashcardsFromMistakes,
   computeNextReview,
   generateFlashcardsFromLesson,
@@ -63,6 +67,7 @@ const ALLOWED_AUDIO_MIMES = new Set([
   'video/webm',
 ]);
 const ALLOWED_VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'application/pdf']);
+const ALLOWED_NOTES_MIMES = new Set(['application/pdf', 'text/plain', 'text/markdown', 'text/x-markdown', 'application/octet-stream']);
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -129,6 +134,39 @@ function handleVisionUpload(req, res, next) {
       error: err.message || 'Invalid image upload.',
       code: err.name || 'BadRequest',
     });
+  });
+}
+
+const notesUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  fileFilter(_req, file, cb) {
+    const baseMime = String(file.mimetype || '').split(';')[0].trim().toLowerCase();
+    const ext = String(file.originalname || '').toLowerCase();
+    if (
+      ALLOWED_NOTES_MIMES.has(baseMime) ||
+      ext.endsWith('.pdf') ||
+      ext.endsWith('.txt') ||
+      ext.endsWith('.md')
+    ) {
+      return cb(null, true);
+    }
+    const err = new Error('Unsupported notes file. Please upload a PDF, TXT, or MD file.');
+    err.status = 400;
+    err.name = 'InvalidNotesFile';
+    return cb(err);
+  },
+});
+
+function handleOptionalNotesUpload(req, res, next) {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (!ct.includes('multipart/form-data')) return next();
+  notesUpload.single('file')(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'Notes file exceeds the 8 MB limit.', code: 'PayloadTooLarge' });
+    }
+    return res.status(err.status || 400).json({ error: err.message || 'Invalid upload.', code: err.name || 'BadRequest' });
   });
 }
 
@@ -332,6 +370,60 @@ Preferred Language: ${langMeta.name} (${langMeta.code})`;
       dailyMinutes: safeMinutes,
       language: langMeta.code,
       estimatedWeeks: Math.min(24, Math.max(1, Number(generated.estimatedWeeks) || 3)),
+      modules: generated.modules,
+      isDemo: generated.isDemo,
+    });
+
+    res.status(201).json({ course, isDemo: generated.isDemo });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/courses/from-notes', courseGenLimiter, handleOptionalNotesUpload, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const level = ALLOWED_LEVELS.has(body.level) ? body.level : 'Beginner';
+    const language = body.language || 'en-IN';
+    if (!isSupportedLanguage(language)) {
+      return res.status(400).json({ error: 'Unsupported language code.' });
+    }
+    const safeMinutes = Math.min(180, Math.max(10, Math.round(Number(body.dailyMinutes) || 30)));
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+    let notesText = typeof body.notes === 'string' ? body.notes.trim() : '';
+
+    if (req.file && req.file.size > 0) {
+      const extracted = await extractTextFromUpload({
+        file: req.file,
+        languageCode: language,
+        sarvamConfigured: isSarvamConfigured(),
+      });
+      notesText = [notesText, extracted.text].filter(Boolean).join('\n\n').trim();
+    }
+
+    if (!notesText || notesText.length < 30) {
+      return res.status(400).json({ error: 'Please paste at least 30 characters of notes or upload a readable PDF/text file.' });
+    }
+
+    const generated = await generateCourseFromNotes({
+      notesText,
+      title,
+      level,
+      dailyMinutes: safeMinutes,
+      language,
+      sarvamConfigured: isSarvamConfigured(),
+    });
+
+    const langMeta = getLanguageMeta(language);
+    const course = store.createCourse(req.sessionId, {
+      skill: String(generated.skill || title || 'Notes Quest').slice(0, 80),
+      title: String(generated.title || title || 'Notes Learning Path').slice(0, 160),
+      subtitle: String(generated.subtitle || 'Roadmap generated from your study notes').slice(0, 300),
+      level,
+      goal: `Master key concepts from ${title || 'uploaded notes'}`.slice(0, 240),
+      dailyMinutes: safeMinutes,
+      language: langMeta.code,
+      estimatedWeeks: Math.min(24, Math.max(1, Number(generated.estimatedWeeks) || 2)),
       modules: generated.modules,
       isDemo: generated.isDemo,
     });
