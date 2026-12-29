@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import multer from 'multer';
 import {
@@ -14,6 +15,7 @@ import {
   generateChatCompletion,
   generateToolChatCompletion,
   SarvamApiError,
+  SarvamConfigError,
   synthesizeSpeech,
   transcribeAudio,
 } from '../services/sarvam.js';
@@ -23,7 +25,13 @@ import {
   buildDemoQuiz,
   buildDemoTutorReply,
 } from '../services/demoFallback.js';
-import { buildVisualizationScene } from '../services/visualizer.js';
+import {
+  buildVisualizationScene,
+  computeVisualizationCacheKey,
+  generateVisualizationSection,
+  planVisualizationOutline,
+  SECTION_ORDER,
+} from '../services/visualizer.js';
 import { executeTutorTool, TUTOR_TOOLS } from '../services/tutorTools.js';
 import * as store from '../db/store.js';
 
@@ -157,14 +165,14 @@ const sttLimiter = createRateLimiter({
 });
 const ttsLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxPerSession: 20,
-  maxPerIp: 40,
+  maxPerSession: 60,
+  maxPerIp: 120,
   name: 'voice_tts',
 });
 const visualizeLimiter = createRateLimiter({
   windowMs: 60_000,
-  maxPerSession: 15,
-  maxPerIp: 30,
+  maxPerSession: 45,
+  maxPerIp: 90,
   name: 'visualize',
 });
 const teachbackLimiter = createRateLimiter({
@@ -865,15 +873,184 @@ router.post('/courses/:courseId/roadmap/apply', (req, res) => {
   }
 });
 
+router.post('/visualize/outline', visualizeLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const sourceType = String(body.sourceType || 'lesson').trim().slice(0, 40);
+    const sourceId = String(body.sourceId || '').trim().slice(0, 120);
+    const title = String(body.title || '').trim().slice(0, 200);
+    const content = String(body.content || '').trim().slice(0, 6000);
+    const skill = String(body.skill || '').trim().slice(0, 120);
+    const level = ALLOWED_LEVELS.has(body.level) ? body.level : 'Beginner';
+    const learnerLanguage = String(body.learnerLanguage || 'en-IN').trim();
+    const targetLanguage = String(body.targetLanguage || 'auto').trim().slice(0, 40);
+    const force = Boolean(body.force);
+
+    if (!content && !title) {
+      return res.status(400).json({ error: 'Lesson or explanation content is required to visualize.' });
+    }
+    if (!isSupportedLanguage(learnerLanguage)) {
+      return res.status(400).json({ error: 'Unsupported learner language code.' });
+    }
+
+    if (!isSarvamConfigured()) {
+      return res.status(503).json({
+        error: 'Needs Sarvam API: add SARVAM_API_KEY in .env to generate multi-scene narrated explainers.',
+        code: 'SarvamConfigError',
+        isDemo: true,
+      });
+    }
+
+    const cacheKey = computeVisualizationCacheKey({
+      sourceType,
+      sourceId,
+      title,
+      content,
+      level,
+      learnerLanguage,
+      targetLanguage,
+    });
+
+    if (!force) {
+      const cached = store.getCachedVisualization(req.sessionId, cacheKey);
+      if (cached?.outline && Array.isArray(cached.outline.sections)) {
+        const allComplete = SECTION_ORDER.every(
+          (s) => Array.isArray(cached.sections?.[s.key]) && cached.sections[s.key].length > 0
+        );
+        if (allComplete) {
+          const totalScenes = SECTION_ORDER.reduce(
+            (sum, s) => sum + (cached.sections[s.key]?.length || 0),
+            0
+          );
+          console.log(
+            '[Visualize]',
+            JSON.stringify({
+              event: 'cache_hit',
+              sceneCount: totalScenes,
+              failedSections: [],
+              generationTimeMs: 0,
+              cached: true,
+            })
+          );
+          return res.json({
+            cacheKey,
+            outline: cached.outline,
+            cachedSections: cached.sections,
+            cached: true,
+            generationTimeMs: 0,
+          });
+        }
+      }
+    }
+
+    const planned = await planVisualizationOutline({
+      sourceType,
+      title,
+      content,
+      skill,
+      level,
+      learnerLanguage,
+      targetLanguage,
+    });
+
+    store.saveVisualizationOutline(req.sessionId, cacheKey, planned.outline);
+
+    res.json({
+      cacheKey,
+      outline: planned.outline,
+      cachedSections: {},
+      cached: false,
+      generationTimeMs: planned.generationTimeMs,
+      model: planned.model,
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+router.post('/visualize/section', visualizeLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const cacheKey = String(body.cacheKey || '').trim().slice(0, 64);
+    const sectionKey = String(body.sectionKey || '').trim().toLowerCase();
+    const force = Boolean(body.force);
+    const outline = body.outline;
+    const context = body.context || {};
+    const priorSummary = String(body.priorSummary || '').slice(0, 600);
+    const existingElementIds = Array.isArray(body.existingElementIds)
+      ? body.existingElementIds.map((id) => String(id).slice(0, 50)).slice(0, 20)
+      : [];
+
+    if (!cacheKey || !SECTION_ORDER.some((s) => s.key === sectionKey)) {
+      return res.status(400).json({ error: 'Valid cacheKey and sectionKey are required.' });
+    }
+    if (!isSarvamConfigured()) {
+      return res.status(503).json({
+        error: 'Needs Sarvam API: add SARVAM_API_KEY in .env to generate multi-scene narrated explainers.',
+        code: 'SarvamConfigError',
+        isDemo: true,
+      });
+    }
+
+    // Read cached outline/section if present; works seamlessly even if cache is empty (Render restart safe)
+    const cachedDoc = store.getCachedVisualization(req.sessionId, cacheKey);
+    if (!force && Array.isArray(cachedDoc?.sections?.[sectionKey]) && cachedDoc.sections[sectionKey].length > 0) {
+      return res.json({
+        cacheKey,
+        sectionKey,
+        scenes: cachedDoc.sections[sectionKey],
+        cached: true,
+        generationTimeMs: 0,
+      });
+    }
+
+    const activeOutline = cachedDoc?.outline || outline;
+    if (!activeOutline || !Array.isArray(activeOutline.sections)) {
+      return res.status(400).json({ error: 'Missing explainer outline context.' });
+    }
+    const sectionMeta =
+      activeOutline.sections.find((s) => s.key === sectionKey) ||
+      body.section;
+    if (!sectionMeta) {
+      return res.status(400).json({ error: 'Requested section does not exist in outline.' });
+    }
+
+    const result = await generateVisualizationSection({
+      context: {
+        title: String(context.title || activeOutline.title || '').slice(0, 200),
+        skill: String(context.skill || '').slice(0, 120),
+        level: String(context.level || 'Beginner').slice(0, 40),
+        content: String(context.content || '').slice(0, 5000),
+      },
+      outline: activeOutline,
+      section: sectionMeta,
+      priorSummary,
+      existingElementIds,
+    });
+
+    store.saveVisualizationSection(req.sessionId, cacheKey, sectionKey, result.scenes, activeOutline);
+
+    res.json({
+      cacheKey,
+      sectionKey,
+      scenes: result.scenes,
+      cached: false,
+      generationTimeMs: result.generationTimeMs,
+      model: result.model,
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
 router.post('/visualize', visualizeLimiter, async (req, res) => {
   try {
-    const {
-      type = 'array',
-      operation = 'traversal',
-      data,
-      target = null,
-      language = 'en-IN',
-    } = req.body || {};
+    const body = req.body || {};
+    const type = body.type ?? body.structure ?? 'array';
+    const operation = body.operation ?? 'traversal';
+    const data = body.data ?? body.values;
+    const target = body.target ?? null;
+    const language = body.language ?? 'en-IN';
 
     if (!isSupportedLanguage(language)) {
       return res.status(400).json({ error: 'Unsupported language code.' });
@@ -1203,14 +1380,38 @@ router.post('/voice/tts', ttsLimiter, async (req, res) => {
       });
     }
 
+    const langMeta = getLanguageMeta(languageCode);
+    const chosenSpeaker = speaker || langMeta.defaultSpeaker;
+    const roundedPace = Math.min(2.0, Math.max(0.5, Number(pace) || 1.0)).toFixed(2);
+    const ttsCacheKey = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ text: text.trim(), languageCode: langMeta.code, speaker: chosenSpeaker, pace: roundedPace }))
+      .digest('hex');
+
+    const cachedAudio = store.getCachedTts(ttsCacheKey);
+    if (cachedAudio) {
+      return res.json({
+        ...cachedAudio,
+        model: config.models.tts,
+        isDemo: false,
+      });
+    }
+
     const result = await synthesizeSpeech({
       text,
-      languageCode,
-      speaker,
-      pace,
+      languageCode: langMeta.code,
+      speaker: chosenSpeaker,
+      pace: Number(roundedPace),
     });
 
-    res.json({ ...result, isDemo: false });
+    store.saveCachedTts(ttsCacheKey, {
+      languageCode: result.languageCode,
+      speaker: result.speaker,
+      mimeType: result.mimeType,
+      audioBase64: result.audioBase64,
+    });
+
+    res.json({ ...result, cached: false, isDemo: false });
   } catch (err) {
     handleApiError(res, err);
   }

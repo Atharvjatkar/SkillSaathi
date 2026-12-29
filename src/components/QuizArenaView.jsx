@@ -10,6 +10,7 @@ import {
   Trash2,
   Trophy,
   HelpCircle,
+  Eye,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import AskTutorModal from './AskTutorModal.jsx';
@@ -27,6 +28,7 @@ export default function QuizArenaView({
   onQuizSubmitted,
   onDeleteCourse,
   onOpenCourse,
+  onVisualize,
   onCreateCourse,
 }) {
   const [selectedLessons, setSelectedLessons] = useState([]);
@@ -293,13 +295,31 @@ export default function QuizArenaView({
           </div>
 
           {revealed[currentIdx] && (
-            <div className="rounded-2xl bg-sky/45 border-2 border-ink p-4 space-y-1">
+            <div className="rounded-2xl bg-sky/45 border-2 border-ink p-4 space-y-2">
               <div className="text-sm font-extrabold text-ink">
                 {answers[currentIdx] === currentQuestion.correctIndex
                   ? 'Spot on!'
                   : 'Not quite — here is why:'}
               </div>
               <p className="text-sm font-medium text-ink">{currentQuestion.explanation}</p>
+              <button
+                type="button"
+                onClick={() =>
+                  onVisualize?.({
+                    sourceType: 'quiz',
+                    sourceId: `${activeQuiz.title}_q${currentIdx}`,
+                    title: currentQuestion.question,
+                    skill: course?.skill || '',
+                    level: course?.level || 'Beginner',
+                    content: `Question: ${currentQuestion.question}\nCorrect Answer: ${currentQuestion.options[currentQuestion.correctIndex]}\nExplanation: ${currentQuestion.explanation}`,
+                    targetLanguage: 'auto',
+                  })
+                }
+                className="tactile-btn bg-yellow text-ink px-3.5 py-1.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Visualize It
+              </button>
             </div>
           )}
 
@@ -340,6 +360,39 @@ export default function QuizArenaView({
               {result.attempt.score} / {result.attempt.total} ({result.attempt.percentage}%)
             </h2>
             <p className="text-sm font-semibold text-muted mt-1">{result.attempt.title}</p>
+          </div>
+          <div className="text-left space-y-2.5 max-w-2xl mx-auto">
+            {(activeQuiz.questions || []).map((q, qIdx) => (
+              <div
+                key={qIdx}
+                className="rounded-2xl border-2 border-ink bg-[#F6F7FC] p-3.5 flex flex-wrap items-start justify-between gap-3"
+              >
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="text-xs font-extrabold text-ink">
+                    {qIdx + 1}. {q.question}
+                  </div>
+                  <div className="text-xs font-medium text-muted">{q.explanation}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onVisualize?.({
+                      sourceType: 'quiz',
+                      sourceId: `${result.attempt.id}_q${qIdx}`,
+                      title: q.question,
+                      skill: course?.skill || '',
+                      level: course?.level || 'Beginner',
+                      content: `Question: ${q.question}\nCorrect Answer: ${q.options[q.correctIndex]}\nExplanation: ${q.explanation}`,
+                      targetLanguage: 'auto',
+                    })
+                  }
+                  className="tactile-btn bg-sky text-ink px-3 py-1 text-xs font-extrabold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Visualize It
+                </button>
+              </div>
+            ))}
           </div>
           <button
             type="button"

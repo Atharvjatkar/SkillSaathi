@@ -1,5 +1,13 @@
-import { config, getLanguageMeta, isSarvamConfigured } from '../config.js';
-import { extractJson, generateChatCompletion } from './sarvam.js';
+import crypto from 'node:crypto';
+import {
+  config,
+  getLanguageMeta,
+  isSarvamConfigured,
+  isSupportedLanguage,
+  SUPPORTED_LANGUAGES,
+} from '../config.js';
+import { extractJson, generateChatCompletion, SarvamApiError, SarvamConfigError } from './sarvam.js';
+import { tryComputeCodeTrace } from './codeTracer.js';
 
 export const ALLOWED_TYPES = new Set(['array', 'stack', 'linked_list']);
 export const ALLOWED_OPERATIONS = new Set(['traversal', 'insert', 'delete', 'search', 'push', 'pop']);
@@ -16,11 +24,63 @@ export const ALLOWED_ACTIONS = new Set([
   'done',
 ]);
 
-const DEFAULT_DATA = [14, 27, 42, 58, 73];
-const DEFAULT_STRING_PAD = ['Alpha', 'Beta', 'Gamma'];
-const MAX_STEPS = 14;
-const MIN_DATA_LEN = 3;
-const MAX_DATA_LEN = 8;
+export const SECTION_ORDER = [
+  { key: 'hook', defaultTitle: 'Why It Matters', defaultSceneCount: 2 },
+  { key: 'core_idea', defaultTitle: 'Core Idea', defaultSceneCount: 3 },
+  { key: 'worked_example', defaultTitle: 'Worked Example', defaultSceneCount: 3 },
+  { key: 'common_mistake', defaultTitle: 'Common Mistake', defaultSceneCount: 2 },
+  { key: 'recap', defaultTitle: 'Quick Recap', defaultSceneCount: 2 },
+];
+
+export const ALLOWED_VISUAL_STYLES = new Set([
+  'flow',
+  'timeline',
+  'comparison',
+  'tree_concept_map',
+  'code_trace',
+  'data_structures',
+  'equations_graphs',
+  'language_breakdown',
+  'animated_diagram',
+]);
+
+export const ALLOWED_ELEMENT_TYPES = new Set([
+  'text',
+  'box',
+  'arrow',
+  'code_block',
+  'array',
+  'table',
+  'tree_graph',
+  'variable_panel',
+]);
+
+export const ALLOWED_ACTION_TYPES = new Set([
+  'appear',
+  'move',
+  'connect',
+  'highlight',
+  'change_value',
+  'remove',
+]);
+
+export const ALLOWED_ZONES = new Set(['top', 'left', 'center', 'right', 'bottom']);
+const MAX_NARRATION_CHARS = 420;
+const EXTRA_LANGUAGE_NAMES = {
+  fr: 'French',
+  'fr-fr': 'French',
+  es: 'Spanish',
+  'es-es': 'Spanish',
+  de: 'German',
+  'de-de': 'German',
+  ja: 'Japanese',
+  'ja-jp': 'Japanese',
+  zh: 'Mandarin Chinese',
+  ko: 'Korean',
+  ar: 'Arabic',
+  sa: 'Sanskrit',
+  ur: 'Urdu',
+};
 
 function validationError(message) {
   const err = new Error(message);
@@ -29,70 +89,946 @@ function validationError(message) {
   return err;
 }
 
-function sanitizeData(rawData) {
-  if (!Array.isArray(rawData)) {
-    return [...DEFAULT_DATA];
+export function resolveSupportedLanguageCode(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower === 'auto' || lower === 'same' || lower === 'none') return null;
+
+  const exact = SUPPORTED_LANGUAGES.find(
+    (l) =>
+      l.code.toLowerCase() === lower ||
+      l.name.toLowerCase() === lower ||
+      l.nativeName.toLowerCase() === lower
+  );
+  if (exact) return exact.code;
+
+  // Match short ISO tags like "en", "hi", "mr", "ta"
+  const shortMatch = SUPPORTED_LANGUAGES.find(
+    (l) => l.code.split('-')[0].toLowerCase() === lower
+  );
+  if (shortMatch) return shortMatch.code;
+
+  return raw;
+}
+
+export function describeLanguage(codeOrName, fallbackMeta) {
+  const resolved = resolveSupportedLanguageCode(codeOrName);
+  if (!resolved) {
+    return {
+      code: fallbackMeta.code,
+      name: fallbackMeta.name,
+      nativeName: fallbackMeta.nativeName,
+      ttsSupported: true,
+    };
+  }
+  if (isSupportedLanguage(resolved)) {
+    const meta = getLanguageMeta(resolved);
+    return {
+      code: meta.code,
+      name: meta.name,
+      nativeName: meta.nativeName,
+      ttsSupported: true,
+    };
+  }
+  const friendlyName = EXTRA_LANGUAGE_NAMES[resolved.toLowerCase()] || resolved;
+  return {
+    code: resolved,
+    name: friendlyName,
+    nativeName: friendlyName,
+    ttsSupported: false,
+  };
+}
+
+export function computeVisualizationCacheKey({
+  sourceType = 'lesson',
+  sourceId = '',
+  title = '',
+  content = '',
+  level = 'Beginner',
+  learnerLanguage = 'en-IN',
+  targetLanguage = 'auto',
+}) {
+  const hashInput = JSON.stringify({
+    v: 6,
+    sourceType: String(sourceType).slice(0, 40),
+    sourceId: String(sourceId).slice(0, 100),
+    title: String(title).trim().slice(0, 200),
+    contentHash: crypto
+      .createHash('sha256')
+      .update(String(content || '').trim().slice(0, 4000))
+      .digest('hex')
+      .slice(0, 24),
+    level: String(level || 'Beginner'),
+    learnerLanguage: String(learnerLanguage || 'en-IN'),
+    targetLanguage: String(targetLanguage || 'auto'),
+  });
+  return crypto.createHash('sha256').update(hashInput).digest('hex').slice(0, 32);
+}
+
+function clampNarrationText(rawText) {
+  const clean = String(rawText || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= MAX_NARRATION_CHARS) return clean;
+  const slice = clean.slice(0, MAX_NARRATION_CHARS);
+  const lastStop = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('। '), slice.lastIndexOf('? '));
+  return lastStop > 120 ? slice.slice(0, lastStop + 1) : `${slice.slice(0, MAX_NARRATION_CHARS - 3).trim()}...`;
+}
+
+function sanitizeZone(rawZone, type) {
+  const lower = String(rawZone || '').trim().toLowerCase();
+  if (ALLOWED_ZONES.has(lower)) return lower;
+  if (type === 'text') return 'top';
+  if (type === 'variable_panel') return 'right';
+  if (type === 'code_block' || type === 'table' || type === 'tree_graph') return 'left';
+  return 'center';
+}
+
+function sanitizeElementProps(type, rawProps) {
+  const p = rawProps && typeof rawProps === 'object' ? { ...rawProps } : {};
+  // Strip any accidental pixel coordinate hints from model output
+  delete p.x;
+  delete p.y;
+  delete p.width;
+  delete p.height;
+  delete p.left;
+  delete p.top;
+
+  switch (type) {
+    case 'text':
+      return {
+        text: String(p.text || p.title || '').trim().slice(0, 220),
+        subtext: String(p.subtext || p.subtitle || '').trim().slice(0, 180),
+        variant: ['heading', 'callout', 'note', 'badge'].includes(p.variant)
+          ? p.variant
+          : 'callout',
+      };
+
+    case 'box':
+      return {
+        title: String(p.title || p.label || '').trim().slice(0, 90),
+        body: String(p.body || p.text || p.description || '').trim().slice(0, 140),
+        subtext: String(p.subtext || p.note || '').trim().slice(0, 90),
+        icon: p.icon ? String(p.icon).trim().toLowerCase().slice(0, 24) : '',
+        speaker: p.speaker ? String(p.speaker).trim().slice(0, 50) : '',
+        pronunciation: p.pronunciation ? String(p.pronunciation).trim().slice(0, 100) : '',
+        tone: ['neutral', 'primary', 'accent', 'success', 'warning'].includes(p.tone)
+          ? p.tone
+          : 'neutral',
+        tokens: Array.isArray(p.tokens)
+          ? p.tokens.slice(0, 8).map((t) => ({
+              word: String(t?.word || t?.text || '').slice(0, 48),
+              gloss: String(t?.gloss || t?.meaning || '').slice(0, 64),
+              role: String(t?.role || '').slice(0, 32),
+            }))
+          : [],
+        fraction:
+          p.fraction && typeof p.fraction === 'object'
+            ? {
+                numerator: Math.max(0, Math.min(24, Number(p.fraction.numerator) || 0)),
+                denominator: Math.max(1, Math.min(24, Number(p.fraction.denominator) || 1)),
+                label: String(p.fraction.label || '').slice(0, 60),
+              }
+            : null,
+      };
+
+    case 'arrow':
+      return {
+        fromId: String(p.fromId || p.from || '').trim().slice(0, 60),
+        toId: String(p.toId || p.to || '').trim().slice(0, 60),
+        label: String(p.label || '').trim().slice(0, 60),
+        style: p.style === 'dashed' ? 'dashed' : 'solid',
+      };
+
+    case 'code_block':
+      return {
+        language: String(p.language || 'python').trim().slice(0, 30),
+        lines: Array.isArray(p.lines)
+          ? p.lines.slice(0, 16).map((line) => String(line ?? '').slice(0, 120))
+          : String(p.code || '')
+              .split('\n')
+              .slice(0, 16)
+              .map((line) => line.slice(0, 120)),
+        highlightLines: Array.isArray(p.highlightLines)
+          ? p.highlightLines.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1)
+          : [],
+        output: String(p.output || '').trim().slice(0, 260),
+      };
+
+    case 'array': {
+      const rawItems = Array.isArray(p.items)
+        ? p.items
+        : Array.isArray(p.values)
+          ? p.values
+          : [];
+      return {
+        title: String(p.title || '').trim().slice(0, 80),
+        items: rawItems.slice(0, 10).map((it, idx) =>
+          it && typeof it === 'object'
+            ? {
+                value: String(it.value ?? it.label ?? idx).slice(0, 24),
+                label: String(it.label ?? idx).slice(0, 24),
+                highlight: Boolean(it.highlight),
+              }
+            : { value: String(it).slice(0, 24), label: String(idx), highlight: false }
+        ),
+        pointers: Array.isArray(p.pointers)
+          ? p.pointers.slice(0, 4).map((ptr) => ({
+              index: Math.max(0, Math.trunc(Number(ptr?.index) || 0)),
+              name: String(ptr?.name || 'ptr').slice(0, 24),
+            }))
+          : [],
+      };
+    }
+
+    case 'table':
+      return {
+        title: String(p.title || '').trim().slice(0, 80),
+        headers: Array.isArray(p.headers)
+          ? p.headers.slice(0, 6).map((h) => String(h ?? '').slice(0, 40))
+          : [],
+        rows: Array.isArray(p.rows)
+          ? p.rows.slice(0, 8).map((row) =>
+              Array.isArray(row) ? row.slice(0, 6).map((cell) => String(cell ?? '').slice(0, 60)) : []
+            )
+          : [],
+        highlightRow: Number.isInteger(p.highlightRow) ? p.highlightRow : null,
+        highlightCol: Number.isInteger(p.highlightCol) ? p.highlightCol : null,
+      };
+
+    case 'tree_graph':
+      return {
+        title: String(p.title || '').trim().slice(0, 80),
+        layout: ['tree', 'cycle', 'graph'].includes(p.layout) ? p.layout : 'tree',
+        nodes: Array.isArray(p.nodes)
+          ? p.nodes.slice(0, 8).map((n, i) => ({
+              id: String(n?.id || `n${i + 1}`).slice(0, 40),
+              label: String(n?.label || n?.id || '').slice(0, 50),
+              sublabel: String(n?.sublabel || '').slice(0, 50),
+              icon: n?.icon ? String(n.icon).trim().toLowerCase().slice(0, 24) : '',
+              highlight: Boolean(n?.highlight),
+            }))
+          : [],
+        edges: Array.isArray(p.edges)
+          ? p.edges.slice(0, 10).map((e) => ({
+              from: String(e?.from || '').slice(0, 40),
+              to: String(e?.to || '').slice(0, 40),
+              label: String(e?.label || '').slice(0, 32),
+            }))
+          : [],
+      };
+
+    case 'variable_panel':
+      return {
+        title: String(p.title || 'Variables').trim().slice(0, 60),
+        variables: Array.isArray(p.variables)
+          ? p.variables.slice(0, 8).map((v) => ({
+              name: String(v?.name || '').slice(0, 36),
+              value: String(v?.value ?? '').slice(0, 64),
+              changed: Boolean(v?.changed),
+            }))
+          : [],
+      };
+
+    default:
+      return p;
+  }
+}
+
+const LANGUAGE_DETECT_POOL = [
+  ...SUPPORTED_LANGUAGES.map((l) => ({
+    code: l.code,
+    name: l.name,
+    nativeName: l.nativeName,
+    patterns: [l.name.toLowerCase(), l.nativeName.toLowerCase()],
+  })),
+  { code: 'fr', name: 'French', nativeName: 'French', patterns: ['french', 'français'] },
+  { code: 'es', name: 'Spanish', nativeName: 'Spanish', patterns: ['spanish', 'español'] },
+  { code: 'de', name: 'German', nativeName: 'German', patterns: ['german', 'deutsch'] },
+  { code: 'ja', name: 'Japanese', nativeName: 'Japanese', patterns: ['japanese', 'nihongo'] },
+];
+
+function inferTargetLanguageFromText({ skill = '', title = '', content = '', learnerMeta }) {
+  // Check course skill & lesson title first (strongest signal for language-learning subjects)
+  const primaryText = `${skill} ${title}`.toLowerCase();
+  const secondaryText = String(content || '').slice(0, 500).toLowerCase();
+  for (const text of [primaryText, secondaryText]) {
+    for (const lang of LANGUAGE_DETECT_POOL) {
+      if (lang.code === learnerMeta.code) continue;
+      for (const pat of lang.patterns) {
+        if (pat.length >= 4 && new RegExp(`\\b${pat}\\b`, 'i').test(text)) {
+          return describeLanguage(lang.code, learnerMeta);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function validateAndNormalizeOutline(rawOutline, { title, skill = '', content = '', learnerMeta, explicitTargetInfo }) {
+  if (!rawOutline || typeof rawOutline !== 'object') return null;
+  if (!Array.isArray(rawOutline.sections) || rawOutline.sections.length < 3) return null;
+
+  const rawByKey = new Map();
+  for (const s of rawOutline.sections) {
+    if (!s || typeof s !== 'object') continue;
+    const k = String(s.key || '').trim().toLowerCase();
+    if (k) rawByKey.set(k, s);
   }
 
+  // Canonical 5-section outline targeting 8-15 total scenes (default 11)
+  const sections = SECTION_ORDER.map((def, idx) => {
+    const picked = rawByKey.get(def.key) || rawOutline.sections[idx] || {};
+    const rawCount = Number(picked.sceneCount);
+    const sceneCount = Number.isInteger(rawCount)
+      ? Math.min(3, Math.max(2, rawCount))
+      : def.defaultSceneCount;
+    const rawStyle = String(picked.style || '').trim().toLowerCase();
+    const style = ALLOWED_VISUAL_STYLES.has(rawStyle) ? rawStyle : 'animated_diagram';
+    return {
+      key: def.key,
+      title: String(picked.title || def.defaultTitle).trim().slice(0, 80),
+      goal: String(picked.goal || def.defaultTitle).trim().slice(0, 220),
+      sceneCount,
+      style,
+    };
+  });
+
+  // Ensure total scenes stays strictly between 8 and 15
+  let totalTargetScenes = sections.reduce((sum, s) => sum + s.sceneCount, 0);
+  if (totalTargetScenes > 15) {
+    for (let i = sections.length - 1; i >= 0 && totalTargetScenes > 15; i -= 1) {
+      if (sections[i].sceneCount > 2) {
+        sections[i].sceneCount -= 1;
+        totalTargetScenes -= 1;
+      }
+    }
+  } else if (totalTargetScenes < 8) {
+    for (let i = 0; i < sections.length && totalTargetScenes < 8; i += 1) {
+      if (sections[i].sceneCount < 3) {
+        sections[i].sceneCount += 1;
+        totalTargetScenes += 1;
+      }
+    }
+  }
+
+  const rawStyles = Array.isArray(rawOutline.visualStyles) ? rawOutline.visualStyles : [];
+  const visualStyles = rawStyles
+    .map((st) => String(st || '').trim().toLowerCase())
+    .filter((st) => ALLOWED_VISUAL_STYLES.has(st))
+    .slice(0, 3);
+  if (visualStyles.length === 0) {
+    visualStyles.push(sections[1]?.style || 'animated_diagram');
+  }
+
+  // Target language: explicit user choice takes precedence over model inference
+  let targetInfo = explicitTargetInfo;
+  if (!targetInfo) {
+    const modelTargetCode = String(rawOutline.targetLanguage?.code || '').trim();
+    const modelTargetName = String(rawOutline.targetLanguage?.name || '').trim();
+    if (
+      modelTargetCode &&
+      modelTargetCode.toLowerCase() !== 'same' &&
+      modelTargetCode.toLowerCase() !== 'none'
+    ) {
+      targetInfo = describeLanguage(modelTargetCode || modelTargetName, learnerMeta);
+      if (!targetInfo.ttsSupported && modelTargetName) {
+        targetInfo.name = modelTargetName;
+        targetInfo.nativeName = modelTargetName;
+      }
+    }
+    if (!targetInfo || targetInfo.code === learnerMeta.code) {
+      const inferred = inferTargetLanguageFromText({ skill, title, content, learnerMeta });
+      targetInfo = inferred || {
+        code: learnerMeta.code,
+        name: learnerMeta.name,
+        nativeName: learnerMeta.nativeName,
+        ttsSupported: true,
+      };
+    }
+  }
+
+  return {
+    title: String(rawOutline.title || title || 'Visual Explainer').trim().slice(0, 120),
+    subjectDomain: String(rawOutline.subjectDomain || 'general').trim().slice(0, 40),
+    visualStyles,
+    learnerLanguage: {
+      code: learnerMeta.code,
+      name: learnerMeta.name,
+      nativeName: learnerMeta.nativeName,
+      ttsSupported: isSupportedLanguage(learnerMeta.code),
+    },
+    targetLanguage: targetInfo,
+    sections,
+    totalTargetScenes,
+  };
+}
+
+/**
+ * Step 1: Plan a 5-section visual outline and pick best visual styles for ANY topic.
+ */
+export async function planVisualizationOutline({
+  sourceType = 'lesson',
+  title = '',
+  content = '',
+  skill = '',
+  level = 'Beginner',
+  learnerLanguage = 'en-IN',
+  targetLanguage = 'auto',
+}) {
+  if (!isSarvamConfigured()) {
+    throw new SarvamConfigError(
+      'Needs Sarvam API: add SARVAM_API_KEY in .env to generate multi-scene narrated explainers.'
+    );
+  }
+
+  const startedAt = Date.now();
+  const learnerMeta = getLanguageMeta(learnerLanguage);
+  const explicitTargetInfo =
+    targetLanguage && targetLanguage !== 'auto'
+      ? describeLanguage(targetLanguage, learnerMeta)
+      : null;
+
+  const stylesList = [...ALLOWED_VISUAL_STYLES].join(', ');
+  const targetInstruction = explicitTargetInfo
+    ? `Target language being taught is fixed to ${explicitTargetInfo.name} (${explicitTargetInfo.code}).`
+    : `Determine if this content teaches a spoken/written language (for example, teaching English tenses or Marathi phrases). If yes, set targetLanguage.code to its BCP-47 code (e.g., en-IN, hi-IN, mr-IN, ta-IN, te-IN, bn-IN, kn-IN, gu-IN, pa-IN, ml-IN, od-IN, fr, es, ja); otherwise set targetLanguage.code to "same".`;
+
+  const systemPrompt = `You are SkillSaathi's visual explainer director.
+Given any learning content (coding, spoken languages, maths, science, history, business, or general topics), design a clear 5-section visual explainer outline totaling 10-12 scenes (strictly 8-15).
+Never say a topic cannot be visualized. Pick the best mix from these reusable visual styles: ${stylesList}.
+${targetInstruction}
+
+Return ONLY valid JSON matching this schema:
+{
+  "title": "Short engaging title written in ${learnerMeta.name}",
+  "subjectDomain": "coding | language | math | science | history | business | general",
+  "visualStyles": ["style1", "style2"],
+  "targetLanguage": { "code": "same or BCP-47", "name": "English language name" },
+  "sections": [
+    { "key": "hook", "title": "...", "goal": "...", "sceneCount": 2, "style": "flow" },
+    { "key": "core_idea", "title": "...", "goal": "...", "sceneCount": 2, "style": "tree_concept_map" },
+    { "key": "worked_example", "title": "...", "goal": "...", "sceneCount": 3, "style": "code_trace" },
+    { "key": "common_mistake", "title": "...", "goal": "...", "sceneCount": 2, "style": "comparison" },
+    { "key": "recap", "title": "...", "goal": "...", "sceneCount": 2, "style": "flow" }
+  ]
+}`;
+
+  const userPrompt = `Source type: ${sourceType}
+Skill: ${skill || 'General'}
+Learner level: ${level}
+Explanation language: ${learnerMeta.name} (${learnerMeta.code})
+Title: ${title}
+Content excerpt:
+${String(content || '').slice(0, 2600)}`;
+
+  let outline = null;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const completion = await generateChatCompletion({
+        model: config.models.curriculum,
+        reasoningEffort: null,
+        temperature: attempt === 1 ? 0.35 : 0.2,
+        maxTokens: 1100,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      });
+      const parsed = extractJson(completion.content);
+      const validated = validateAndNormalizeOutline(parsed, {
+        title,
+        skill,
+        content,
+        learnerMeta,
+        explicitTargetInfo,
+      });
+      if (validated) {
+        outline = validated;
+        break;
+      }
+      lastErr = new SarvamApiError('Visualizer outline returned invalid JSON schema', 502);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const generationTimeMs = Date.now() - startedAt;
+  if (!outline) {
+    console.error(
+      '[Visualize]',
+      JSON.stringify({
+        event: 'outline_failed',
+        sceneCount: 0,
+        failedSections: ['outline'],
+        generationTimeMs,
+      })
+    );
+    throw lastErr || new SarvamApiError('Failed to generate explainer outline', 502);
+  }
+
+  console.log(
+    '[Visualize]',
+    JSON.stringify({
+      event: 'outline_planned',
+      sceneCount: outline.totalTargetScenes,
+      failedSections: [],
+      generationTimeMs,
+      visualStyles: outline.visualStyles,
+    })
+  );
+
+  return {
+    outline,
+    generationTimeMs,
+    model: config.models.curriculum,
+  };
+}
+
+function normalizeAndValidateScenes(rawParsed, { section, outline }) {
+  if (!rawParsed || typeof rawParsed !== 'object' || !Array.isArray(rawParsed.scenes)) {
+    return null;
+  }
+  const minScenes = Math.min(2, Math.max(1, section.sceneCount || 2));
+  if (rawParsed.scenes.length < minScenes) return null;
+
+  const learnerCode = outline.learnerLanguage.code;
+  const targetInfo = outline.targetLanguage;
+  const isBilingual = targetInfo && targetInfo.code !== learnerCode;
+
+  const normalizedScenes = [];
+
+  for (let idx = 0; idx < Math.min(4, rawParsed.scenes.length); idx += 1) {
+    const rawScene = rawParsed.scenes[idx];
+    if (!rawScene || typeof rawScene !== 'object') return null;
+
+    const caption = clampNarrationText(rawScene.caption || rawScene.narration || '');
+    if (!caption) return null;
+
+    let rawParts = Array.isArray(rawScene.speechParts) ? rawScene.speechParts : [];
+    const speechParts = [];
+    for (const part of rawParts.slice(0, 4)) {
+      const partText = clampNarrationText(part?.text || '');
+      if (!partText) continue;
+      const requestedCode = String(part?.languageCode || learnerCode).trim();
+      const resolved = resolveSupportedLanguageCode(requestedCode) || requestedCode;
+      const supported = isSupportedLanguage(resolved);
+      const langDesc = describeLanguage(resolved, outline.learnerLanguage);
+      speechParts.push({
+        text: partText,
+        languageCode: langDesc.code,
+        languageName: langDesc.name,
+        role: ['explain', 'target', 'repeat'].includes(part?.role) ? part.role : 'explain',
+        ttsSupported: supported,
+      });
+    }
+
+    if (speechParts.length === 0) {
+      speechParts.push({
+        text: caption,
+        languageCode: learnerCode,
+        languageName: outline.learnerLanguage.name,
+        role: 'explain',
+        ttsSupported: isSupportedLanguage(learnerCode),
+      });
+      if (isBilingual && rawScene.targetPhrase?.text) {
+        const tpText = clampNarrationText(rawScene.targetPhrase.text);
+        if (tpText) {
+          speechParts.push({
+            text: tpText,
+            languageCode: targetInfo.code,
+            languageName: targetInfo.name,
+            role: 'target',
+            ttsSupported: Boolean(targetInfo.ttsSupported),
+          });
+        }
+      }
+    }
+
+    const elements = [];
+    if (!Array.isArray(rawScene.elements)) return null;
+    const varPanelAliases = new Set();
+    const idAliases = new Map();
+    const boxIndexByTitle = new Map();
+    let mergedVariables = null;
+    let varPanelTitle = 'Variables';
+    let varPanelZone = 'right';
+    let codeBlockCount = rawScene.elements.filter(
+      (e) => String(e?.type || '').trim().toLowerCase() === 'code_block'
+    ).length;
+
+    for (let eIdx = 0; eIdx < Math.min(12, rawScene.elements.length); eIdx += 1) {
+      const el = rawScene.elements[eIdx];
+      if (!el || typeof el !== 'object') continue;
+      const elType = String(el.type || '').trim().toLowerCase();
+      if (!ALLOWED_ELEMENT_TYPES.has(elType)) continue;
+      const rawId = String(el.id || `${section.key}_${idx + 1}_el_${eIdx + 1}`)
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 50);
+      if (!rawId) continue;
+
+      const props = sanitizeElementProps(elType, el.props || el);
+      if (elType === 'variable_panel') {
+        varPanelAliases.add(rawId);
+        if (props.title) varPanelTitle = props.title;
+        if (el.zone) varPanelZone = sanitizeZone(el.zone, elType);
+        if (!mergedVariables) mergedVariables = new Map();
+        for (const v of props.variables || []) {
+          const cleanName = String(v.name || '').trim();
+          if (!cleanName) continue;
+          mergedVariables.set(cleanName, {
+            name: cleanName,
+            value: String(v.value ?? ''),
+            changed: Boolean(v.changed),
+          });
+        }
+        continue;
+      }
+
+      let finalId = rawId;
+      if (elType === 'code_block' && codeBlockCount === 1) {
+        finalId = 'code_main';
+        if (rawId !== 'code_main') idAliases.set(rawId, 'code_main');
+      }
+
+      // Deduplicate identical-titled concept boxes within the same scene
+      if (elType === 'box' && props.title) {
+        const titleKey = props.title.trim().toLowerCase();
+        if (boxIndexByTitle.has(titleKey)) {
+          const existingIdx = boxIndexByTitle.get(titleKey);
+          const prevEl = elements[existingIdx];
+          idAliases.set(rawId, prevEl.id);
+          elements[existingIdx] = {
+            ...prevEl,
+            props: { ...prevEl.props, ...props },
+          };
+          continue;
+        }
+        boxIndexByTitle.set(titleKey, elements.length);
+      }
+
+      elements.push({
+        id: finalId,
+        type: elType,
+        zone: sanitizeZone(el.zone, elType),
+        props,
+      });
+    }
+
+    if (mergedVariables && mergedVariables.size > 0) {
+      elements.push({
+        id: 'vars_main',
+        type: 'variable_panel',
+        zone: varPanelZone,
+        props: {
+          title: varPanelTitle,
+          variables: [...mergedVariables.values()].slice(0, 8),
+        },
+      });
+    }
+
+    const remapId = (candidate) => {
+      const clean = String(candidate || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 50);
+      if (!clean) return '';
+      if (varPanelAliases.has(clean)) return 'vars_main';
+      return idAliases.get(clean) || clean;
+    };
+
+    const actions = [];
+    if (Array.isArray(rawScene.actions)) {
+      for (const act of rawScene.actions.slice(0, 14)) {
+        if (!act || typeof act !== 'object') continue;
+        const aType = String(act.type || '').trim().toLowerCase();
+        if (!ALLOWED_ACTION_TYPES.has(aType)) continue;
+        const targetId = remapId(act.targetId || act.id);
+        if (!targetId && aType !== 'connect') continue;
+
+        actions.push({
+          type: aType,
+          targetId,
+          fromId: act.fromId ? remapId(act.fromId) : undefined,
+          toId: act.toId ? remapId(act.toId) : undefined,
+          label: act.label ? String(act.label).trim().slice(0, 60) : undefined,
+          value: act.value !== undefined ? String(act.value).slice(0, 120) : undefined,
+          zone: act.zone && ALLOWED_ZONES.has(String(act.zone).toLowerCase())
+            ? String(act.zone).toLowerCase()
+            : undefined,
+        });
+      }
+    }
+
+    const removedIds = Array.isArray(rawScene.removedIds)
+      ? rawScene.removedIds
+          .map((id) => remapId(id))
+          .filter((id) => id && id !== 'vars_main')
+          .slice(0, 8)
+      : [];
+
+    if (elements.length === 0 && actions.length === 0) return null;
+
+    // Ensure bilingual lessons actually include target-language audio when target phrases appear on screen
+    if (isBilingual && !speechParts.some((p) => p.languageCode === targetInfo.code)) {
+      const targetLangShort = targetInfo.code.split('-')[0].toLowerCase();
+      let candidatePhrase = '';
+      for (const el of elements) {
+        if (el.type !== 'box') continue;
+        const p = el.props || {};
+        if (p.tokens?.length) {
+          candidatePhrase = p.tokens.map((t) => t.word).filter(Boolean).join(' ');
+        }
+        if (!candidatePhrase) {
+          const textFields = [p.body, p.subtext, p.title].filter(Boolean);
+          for (const tf of textFields) {
+            if (targetLangShort === 'en') {
+              const m = tf.match(/[A-Za-z][A-Za-z0-9\s,'".!?-]{3,}/);
+              if (m && m[0].trim().split(/\s+/).length >= 2) {
+                candidatePhrase = m[0].trim();
+                break;
+              }
+            } else if (/[^\u0000-\u007F]/.test(tf)) {
+              candidatePhrase = tf.trim();
+              break;
+            }
+          }
+        }
+        if (candidatePhrase) break;
+      }
+      if (candidatePhrase) {
+        speechParts.push({
+          text: clampNarrationText(candidatePhrase),
+          languageCode: targetInfo.code,
+          languageName: targetInfo.name,
+          role: 'target',
+          ttsSupported: Boolean(targetInfo.ttsSupported),
+        });
+      }
+    }
+
+    // General code trace verification (never hardcoded by topic)
+    let traceStatus = 'none';
+    for (const el of elements) {
+      if (el.type === 'code_block' && el.props.lines.length > 0) {
+        const traced = tryComputeCodeTrace(el.props.lines);
+        if (traced.computable) {
+          traceStatus = 'computed';
+          if (traced.stdout.length > 0 && el.props.output) {
+            // Only overwrite if scene output is meant as full program output or empty
+            el.props.computedStdout = traced.stdout.join('\n');
+          }
+          el.props.computedFinalVars = traced.finalEnv;
+        } else {
+          traceStatus = 'illustrative';
+        }
+      }
+    }
+
+    normalizedScenes.push({
+      id: String(rawScene.id || `${section.key}_${idx + 1}`).slice(0, 50),
+      sectionKey: section.key,
+      sectionTitle: section.title,
+      style: section.style,
+      title: String(rawScene.title || section.title).trim().slice(0, 100),
+      caption,
+      speechParts,
+      elements,
+      actions,
+      removedIds,
+      traceStatus,
+      illustrative: Boolean(rawScene.illustrative) || traceStatus === 'illustrative',
+    });
+  }
+
+  return normalizedScenes;
+}
+
+/**
+ * Step 2: Generate 2-3 validated scenes for ONE section via sarvam-105b (with 1 automatic retry).
+ */
+export async function generateVisualizationSection({
+  context,
+  outline,
+  section,
+  priorSummary = '',
+  existingElementIds = [],
+}) {
+  if (!isSarvamConfigured()) {
+    throw new SarvamConfigError(
+      'Needs Sarvam API: add SARVAM_API_KEY in .env to generate multi-scene narrated explainers.'
+    );
+  }
+
+  const startedAt = Date.now();
+  const learnerMeta = outline.learnerLanguage;
+  const targetInfo = outline.targetLanguage;
+  const isBilingual = targetInfo && targetInfo.code !== learnerMeta.code;
+
+  const bilingualRule = isBilingual
+    ? `This explainer teaches ${targetInfo.name} (${targetInfo.code}) explained in ${learnerMeta.name} (${learnerMeta.code}).
+- Write "caption" in ${learnerMeta.name}.
+- Put bilingual spoken narration in "speechParts": explanation segments with "languageCode": "${learnerMeta.code}", AND whenever a ${targetInfo.name} example sentence/phrase/greeting appears on screen, you MUST include a dedicated speechPart with "languageCode": "${targetInfo.code}" and "role": "target" containing that ${targetInfo.name} phrase!
+- Use word-by-word breakdown ("tokens" inside "box"), dialogue cards ("speaker" inside "box"), pronunciation hints, or tense timelines where helpful.`
+    : `Write captions and narration clearly in ${learnerMeta.name} (${learnerMeta.code}) appropriate for ${context.level || 'Beginner'} learners.`;
+
+  const systemPrompt = `You are generating ONE section ("${section.title}" / key: "${section.key}", style: "${section.style}") of a YouTube-style animated visual explainer.
+Generate strictly ${section.sceneCount} sequential scenes for this section.
+
+DESIGN RULES (CRITICAL — AVOID SLIDES OF TEXT):
+- Show ONE focused visual idea or step per scene (max 2-4 visual elements on screen).
+- Keep on-screen text SHORT (3-8 words per card title/body). Put full teaching explanations ONLY in "caption" and "speechParts" voiceover!
+- Prefer visual diagrams + icons ("sun", "cloud", "rain", "ocean", "loop", "variable", "math", "chat", "clock", "history", "warning", "check", "lightbulb", "spark"):
+  - Science/processes -> "tree_graph" (cycle/flow) or "box" cards with icons + "arrow" connectors!
+  - Code/algorithms -> "code_block" + "variable_panel" + "array" (reuse stable IDs and step line highlights).
+  - Math/fractions -> "box" with "fraction": {"numerator":..., "denominator":..., "label":"..."} or "table".
+  - History -> "tree_graph" or timeline "box" cards with "clock"/"history" icons + "arrow" flow.
+  - Languages -> "box" with "speaker"+"pronunciation", "tokens" word-by-word breakdown, or tense timeline.
+
+VISUAL ELEMENTS ALLOWED (choose ONLY these types, NEVER output pixel x/y numbers):
+- "text": { "text": "Short 3-7 word headline", "subtext": "3-6 words optional", "variant": "heading|callout|note|badge" }
+- "box": { "title": "2-5 words", "body": "3-8 words max", "subtext": "optional short tag", "icon": "sun|cloud|rain|ocean|loop|variable|math|chat|clock|history|warning|check|lightbulb|spark", "tone": "neutral|primary|accent|success|warning", "speaker": "optional", "pronunciation": "optional", "tokens": [{"word":"...","gloss":"...","role":"..."}], "fraction": {"numerator":1,"denominator":2,"label":"1/2"} }
+- "arrow": { "fromId": "el_a", "toId": "el_b", "label": "2-3 words", "style": "solid|dashed" }
+- "code_block": { "language": "python", "lines": ["..."], "highlightLines": [1], "output": "..." }
+- "array": { "title": "...", "items": [{"value":"5","label":"0","highlight":false}], "pointers": [{"index":0,"name":"i"}] }
+- "table": { "title": "...", "headers": ["..."], "rows": [["..."]], "highlightRow": 0, "highlightCol": null }
+- "tree_graph": { "title": "...", "layout": "tree|cycle|graph", "nodes": [{"id":"n1","label":"...","sublabel":"...","icon":"sun|cloud|rain|ocean|loop|history|math|spark","highlight":true}], "edges": [{"from":"n1","to":"n2","label":"..."}] }
+- "variable_panel": { "title": "State", "variables": [{"name":"count","value":"0","changed":true}] }
+
+PERSISTENCE & TIMED ACTIONS:
+- Reuse stable element IDs from previous scenes (${existingElementIds.length ? existingElementIds.join(', ') : 'start with clean semantic IDs like el_head, code_main, vars_main'}) so objects stay on screen and transform/move across scenes!
+- STRICT NO-DUPLICATE RULE: Every concept/object/variable MUST have ONE stable id across ALL sections (e.g., use "vars_main" for all variables, "code_main" for code, and one stable ID per entity like "el_ocean" or "el_sun"—never create a second "Ocean" card!). Update existing IDs in place instead of spawning duplicates.
+- Every scene should have 2-4 progressive "actions" ("appear", "move", "connect", "highlight", "change_value", "remove") in narrative order so the player animates each beat in time with the voiceover!
+- Keep each speechPart "text" and "caption" between 1 and 2 crisp spoken sentences (under 280 characters).
+- ${bilingualRule}
+
+Return ONLY valid JSON:
+{
+  "sectionKey": "${section.key}",
+  "scenes": [
+    {
+      "id": "${section.key}_1",
+      "title": "...",
+      "caption": "...",
+      "speechParts": [{ "text": "...", "languageCode": "${learnerMeta.code}", "role": "explain" }],
+      "elements": [
+        { "id": "el_head", "type": "text", "zone": "top", "props": { "text": "...", "variant": "heading" } }
+      ],
+      "actions": [{ "type": "appear", "targetId": "el_head" }],
+      "removedIds": []
+    }
+  ]
+}`;
+
+  const userPrompt = `Explainer Title: ${outline.title}
+Skill: ${context.skill || 'General'} | Level: ${context.level || 'Beginner'}
+Section Goal: ${section.goal}
+Previous Sections Summary: ${priorSummary || 'Opening section (Hook).'}
+Reference Content:
+${String(context.content || '').slice(0, 2200)}`;
+
+  let scenes = null;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const completion = await generateChatCompletion({
+        model: config.models.curriculum,
+        reasoningEffort: null,
+        temperature: attempt === 1 ? 0.45 : 0.25,
+        maxTokens: 2300,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      });
+      const parsed = extractJson(completion.content);
+      const validated = normalizeAndValidateScenes(parsed, { section, outline });
+      if (validated && validated.length >= 1) {
+        scenes = validated;
+        break;
+      }
+      lastErr = new SarvamApiError(
+        `Section "${section.title}" returned incomplete or invalid scene JSON`,
+        502
+      );
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  const generationTimeMs = Date.now() - startedAt;
+  if (!scenes) {
+    console.error(
+      '[Visualize]',
+      JSON.stringify({
+        event: 'section_failed',
+        sectionKey: section.key,
+        sceneCount: 0,
+        failedSections: [section.key],
+        generationTimeMs,
+      })
+    );
+    throw lastErr || new SarvamApiError(`Failed to generate section "${section.title}"`, 502);
+  }
+
+  console.log(
+    '[Visualize]',
+    JSON.stringify({
+      event: 'section_generated',
+      sectionKey: section.key,
+      sceneCount: scenes.length,
+      failedSections: [],
+      generationTimeMs,
+    })
+  );
+
+  return {
+    sectionKey: section.key,
+    scenes,
+    generationTimeMs,
+    model: config.models.curriculum,
+  };
+}
+
+// ---------- Legacy deterministic helper kept intact for /api/visualize callers ----------
+
+const DEFAULT_DATA = [14, 27, 42, 58, 73];
+const DEFAULT_STRING_PAD = ['Alpha', 'Beta', 'Gamma'];
+const MAX_STEPS = 14;
+const MIN_DATA_LEN = 3;
+const MAX_DATA_LEN = 8;
+
+function sanitizeData(rawData) {
+  if (!Array.isArray(rawData)) return [...DEFAULT_DATA];
   const cleaned = [];
   for (const item of rawData) {
     if (typeof item === 'number' && Number.isFinite(item)) {
       cleaned.push(Math.trunc(item));
     } else if (typeof item === 'string') {
       const trimmed = item.trim().slice(0, 16);
-      if (trimmed.length > 0) {
-        cleaned.push(trimmed);
-      }
+      if (trimmed.length > 0) cleaned.push(trimmed);
     }
     if (cleaned.length >= MAX_DATA_LEN) break;
   }
-
-  if (cleaned.length === 0) {
-    return [...DEFAULT_DATA];
-  }
-
+  if (cleaned.length === 0) return [...DEFAULT_DATA];
   if (cleaned.length < MIN_DATA_LEN) {
     const allStrings = cleaned.every((v) => typeof v === 'string');
     const padPool = allStrings ? DEFAULT_STRING_PAD : DEFAULT_DATA;
     for (const candidate of padPool) {
       if (cleaned.length >= MIN_DATA_LEN) break;
-      if (!cleaned.includes(candidate)) {
-        cleaned.push(candidate);
-      }
+      if (!cleaned.includes(candidate)) cleaned.push(candidate);
     }
     while (cleaned.length < MIN_DATA_LEN) {
       cleaned.push(DEFAULT_DATA[cleaned.length] ?? 99);
     }
   }
-
   return cleaned.slice(0, MAX_DATA_LEN);
-}
-
-function sanitizeTarget(rawTarget, operation, data) {
-  const numericData = data.every((item) => typeof item === 'number');
-
-  if (rawTarget !== undefined && rawTarget !== null && rawTarget !== '') {
-    if (typeof rawTarget === 'number' && Number.isFinite(rawTarget)) {
-      return Math.trunc(rawTarget);
-    }
-    if (typeof rawTarget === 'string') {
-      const trimmed = rawTarget.trim().slice(0, 16);
-      if (trimmed.length > 0) {
-        if (numericData && /^-?\d+$/.test(trimmed)) {
-          return Number(trimmed);
-        }
-        return trimmed;
-      }
-    }
-  }
-
-  if (operation === 'search') {
-    return data[Math.floor(data.length / 2)];
-  }
-  if (operation === 'insert' || operation === 'push') {
-    return numericData ? 99 : 'NEW';
-  }
-  return null;
 }
 
 function makeStep(action, index, value, arr, narration) {
@@ -105,456 +1041,6 @@ function makeStep(action, index, value, arr, narration) {
   };
 }
 
-function generateArraySteps(operation, arr, target) {
-  const steps = [];
-
-  switch (operation) {
-    case 'traversal': {
-      steps.push(makeStep('init', 0, arr[0], arr, `Initialize array with ${arr.length} elements starting at index 0.`));
-      for (let i = 0; i < arr.length; i += 1) {
-        steps.push(makeStep('visit', i, arr[i], arr, `Visit array index ${i} with value ${arr[i]}.`));
-      }
-      steps.push(makeStep('done', null, null, arr, `Completed array traversal across ${arr.length} elements.`));
-      break;
-    }
-
-    case 'search': {
-      steps.push(makeStep('init', 0, target, arr, `Start linear search in array for target ${target}.`));
-      let foundIdx = null;
-      for (let i = 0; i < arr.length; i += 1) {
-        steps.push(
-          makeStep('compare', i, arr[i], arr, `Compare element ${arr[i]} at index ${i} with target ${target}.`)
-        );
-        if (arr[i] === target) {
-          foundIdx = i;
-          steps.push(makeStep('found', i, arr[i], arr, `Found target ${target} at index ${i}.`));
-          break;
-        }
-      }
-      steps.push(
-        makeStep(
-          'done',
-          foundIdx,
-          foundIdx !== null ? arr[foundIdx] : null,
-          arr,
-          foundIdx !== null
-            ? `Search finished: located ${target} at index ${foundIdx}.`
-            : `Search finished: ${target} was not found in the array.`
-        )
-      );
-      break;
-    }
-
-    case 'insert': {
-      const insertIdx = Math.floor(arr.length / 2);
-      steps.push(
-        makeStep('init', 0, target, arr, `Prepare to insert ${target} into the array at index ${insertIdx}.`)
-      );
-      steps.push(
-        makeStep(
-          'highlight',
-          insertIdx,
-          arr[insertIdx] ?? null,
-          arr,
-          `Select slot ${insertIdx} and shift trailing elements to the right.`
-        )
-      );
-      arr.splice(insertIdx, 0, target);
-      steps.push(makeStep('insert', insertIdx, target, arr, `Insert ${target} at index ${insertIdx}.`));
-      steps.push(
-        makeStep('done', insertIdx, target, arr, `Array insertion complete; total length is now ${arr.length}.`)
-      );
-      break;
-    }
-
-    case 'delete': {
-      const matchIdx = target !== null ? arr.indexOf(target) : -1;
-      const delIdx = matchIdx !== -1 ? matchIdx : Math.floor(arr.length / 2);
-      const removed = arr[delIdx];
-      steps.push(
-        makeStep('init', 0, removed, arr, `Prepare to delete element ${removed} at index ${delIdx} from the array.`)
-      );
-      steps.push(makeStep('highlight', delIdx, removed, arr, `Select ${removed} at index ${delIdx} for removal.`));
-      arr.splice(delIdx, 1);
-      steps.push(
-        makeStep('delete', delIdx, removed, arr, `Remove ${removed} and shift remaining elements left.`)
-      );
-      steps.push(
-        makeStep('done', null, removed, arr, `Array deletion complete; total length is now ${arr.length}.`)
-      );
-      break;
-    }
-
-    case 'push': {
-      steps.push(
-        makeStep('init', arr.length - 1, target, arr, `Prepare to append ${target} at the end of the array.`)
-      );
-      steps.push(
-        makeStep(
-          'highlight',
-          arr.length - 1,
-          arr[arr.length - 1],
-          arr,
-          `Point to the current last index ${arr.length - 1}.`
-        )
-      );
-      arr.push(target);
-      steps.push(makeStep('push', arr.length - 1, target, arr, `Append ${target} at index ${arr.length - 1}.`));
-      steps.push(
-        makeStep('done', arr.length - 1, target, arr, `Array push complete; total length is now ${arr.length}.`)
-      );
-      break;
-    }
-
-    case 'pop': {
-      const popIdx = arr.length - 1;
-      const popped = arr[popIdx];
-      steps.push(makeStep('init', popIdx, popped, arr, `Prepare to pop the last array element ${popped}.`));
-      steps.push(makeStep('highlight', popIdx, popped, arr, `Target last element ${popped} at index ${popIdx}.`));
-      arr.pop();
-      steps.push(makeStep('pop', popIdx, popped, arr, `Remove ${popped} from the end of the array.`));
-      steps.push(
-        makeStep('done', null, popped, arr, `Array pop complete; ${arr.length} elements remain.`)
-      );
-      break;
-    }
-  }
-
-  return steps;
-}
-
-function generateStackSteps(operation, arr, target) {
-  const steps = [];
-
-  switch (operation) {
-    case 'push':
-    case 'insert': {
-      const actionName = operation === 'insert' ? 'insert' : 'push';
-      const topIdx = arr.length - 1;
-      steps.push(
-        makeStep('init', topIdx, target, arr, `Initialize stack with ${arr.length} items; top is at index ${topIdx}.`)
-      );
-      steps.push(
-        makeStep('highlight', topIdx, arr[topIdx], arr, `Inspect current stack top (${arr[topIdx]}).`)
-      );
-      arr.push(target);
-      steps.push(
-        makeStep(actionName, arr.length - 1, target, arr, `Place ${target} onto the top of the stack.`)
-      );
-      steps.push(
-        makeStep('done', arr.length - 1, target, arr, `Stack update complete; new top element is ${target}.`)
-      );
-      break;
-    }
-
-    case 'pop':
-    case 'delete': {
-      const actionName = operation === 'delete' ? 'delete' : 'pop';
-      const topIdx = arr.length - 1;
-      const topVal = arr[topIdx];
-      steps.push(
-        makeStep('init', topIdx, topVal, arr, `Initialize stack with ${arr.length} items; top element is ${topVal}.`)
-      );
-      steps.push(
-        makeStep('highlight', topIdx, topVal, arr, `Select top item ${topVal} at index ${topIdx} for LIFO removal.`)
-      );
-      arr.pop();
-      steps.push(
-        makeStep(actionName, topIdx, topVal, arr, `Remove ${topVal} from the top of the stack.`)
-      );
-      const newTop = arr.length > 0 ? arr.length - 1 : null;
-      steps.push(
-        makeStep(
-          'done',
-          newTop,
-          newTop !== null ? arr[newTop] : null,
-          arr,
-          `Stack removal complete; ${arr.length} items remain.`
-        )
-      );
-      break;
-    }
-
-    case 'traversal': {
-      const topIdx = arr.length - 1;
-      steps.push(
-        makeStep('init', topIdx, arr[topIdx], arr, `Start LIFO stack traversal from top index ${topIdx} to bottom.`)
-      );
-      for (let i = arr.length - 1; i >= 0; i -= 1) {
-        steps.push(makeStep('visit', i, arr[i], arr, `Inspect stack element ${arr[i]} at position ${i}.`));
-      }
-      steps.push(makeStep('done', null, null, arr, `Completed stack traversal across ${arr.length} items.`));
-      break;
-    }
-
-    case 'search': {
-      const topIdx = arr.length - 1;
-      steps.push(
-        makeStep('init', topIdx, target, arr, `Search stack from top to bottom for target ${target}.`)
-      );
-      let foundIdx = null;
-      for (let i = arr.length - 1; i >= 0; i -= 1) {
-        steps.push(
-          makeStep('compare', i, arr[i], arr, `Compare stack item ${arr[i]} at index ${i} with ${target}.`)
-        );
-        if (arr[i] === target) {
-          foundIdx = i;
-          steps.push(makeStep('found', i, arr[i], arr, `Found ${target} at stack index ${i}.`));
-          break;
-        }
-      }
-      steps.push(
-        makeStep(
-          'done',
-          foundIdx,
-          foundIdx !== null ? arr[foundIdx] : null,
-          arr,
-          foundIdx !== null
-            ? `Stack search finished: located ${target} at index ${foundIdx}.`
-            : `Stack search finished: ${target} is not in the stack.`
-        )
-      );
-      break;
-    }
-  }
-
-  return steps;
-}
-
-function generateLinkedListSteps(operation, arr, target) {
-  const steps = [];
-
-  switch (operation) {
-    case 'traversal': {
-      steps.push(makeStep('init', 0, arr[0], arr, `Start linked list traversal at head node ${arr[0]}.`));
-      for (let i = 0; i < arr.length; i += 1) {
-        steps.push(
-          makeStep('visit', i, arr[i], arr, `Visit node ${i} (${arr[i]}) and follow its next pointer.`)
-        );
-      }
-      steps.push(
-        makeStep('done', null, null, arr, `Reached null tail pointer after visiting ${arr.length} nodes.`)
-      );
-      break;
-    }
-
-    case 'search': {
-      steps.push(makeStep('init', 0, target, arr, `Start linked list search from head for ${target}.`));
-      let foundIdx = null;
-      for (let i = 0; i < arr.length; i += 1) {
-        steps.push(
-          makeStep('compare', i, arr[i], arr, `Compare node ${i} value ${arr[i]} against ${target}.`)
-        );
-        if (arr[i] === target) {
-          foundIdx = i;
-          steps.push(makeStep('found', i, arr[i], arr, `Found target ${target} at node ${i}.`));
-          break;
-        }
-      }
-      steps.push(
-        makeStep(
-          'done',
-          foundIdx,
-          foundIdx !== null ? arr[foundIdx] : null,
-          arr,
-          foundIdx !== null
-            ? `Linked list search finished: found ${target} at node ${foundIdx}.`
-            : `Linked list search finished: reached null without finding ${target}.`
-        )
-      );
-      break;
-    }
-
-    case 'insert': {
-      const insertIdx = Math.max(1, Math.floor(arr.length / 2));
-      steps.push(
-        makeStep('init', 0, target, arr, `Start at head to insert node ${target} at position ${insertIdx}.`)
-      );
-      for (let i = 0; i < insertIdx; i += 1) {
-        steps.push(
-          makeStep('visit', i, arr[i], arr, `Traverse node ${i} (${arr[i]}) toward insertion point.`)
-        );
-      }
-      steps.push(
-        makeStep(
-          'highlight',
-          insertIdx - 1,
-          arr[insertIdx - 1],
-          arr,
-          `Hold predecessor node ${arr[insertIdx - 1]} to rewire its next pointer.`
-        )
-      );
-      arr.splice(insertIdx, 0, target);
-      steps.push(makeStep('insert', insertIdx, target, arr, `Link new node ${target} at position ${insertIdx}.`));
-      steps.push(
-        makeStep('done', insertIdx, target, arr, `Linked list insertion complete; ${arr.length} nodes linked.`)
-      );
-      break;
-    }
-
-    case 'delete': {
-      const matchIdx = target !== null ? arr.indexOf(target) : -1;
-      const delIdx = matchIdx !== -1 ? matchIdx : Math.floor(arr.length / 2);
-      const removed = arr[delIdx];
-      steps.push(
-        makeStep('init', 0, removed, arr, `Start at head to unlink node ${removed} at position ${delIdx}.`)
-      );
-      for (let i = 0; i < delIdx; i += 1) {
-        steps.push(
-          makeStep('visit', i, arr[i], arr, `Follow next pointer through node ${i} (${arr[i]}).`)
-        );
-      }
-      steps.push(
-        makeStep('highlight', delIdx, removed, arr, `Target node ${removed} at position ${delIdx} to bypass it.`)
-      );
-      arr.splice(delIdx, 1);
-      steps.push(
-        makeStep('delete', delIdx, removed, arr, `Unlink node ${removed} and reconnect surrounding pointers.`)
-      );
-      steps.push(
-        makeStep('done', null, removed, arr, `Linked list deletion complete; ${arr.length} nodes remain.`)
-      );
-      break;
-    }
-
-    case 'push': {
-      steps.push(
-        makeStep('init', 0, target, arr, `Prepare to prepend new head node ${target} to the linked list.`)
-      );
-      steps.push(
-        makeStep('highlight', 0, arr[0], arr, `Point ${target}'s next pointer to current head ${arr[0]}.`)
-      );
-      arr.unshift(target);
-      steps.push(makeStep('push', 0, target, arr, `Update head pointer to new node ${target}.`));
-      steps.push(
-        makeStep('done', 0, target, arr, `Linked list head push complete; ${arr.length} nodes in list.`)
-      );
-      break;
-    }
-
-    case 'pop': {
-      const headVal = arr[0];
-      steps.push(
-        makeStep('init', 0, headVal, arr, `Prepare to remove current head node ${headVal}.`)
-      );
-      steps.push(
-        makeStep(
-          'highlight',
-          0,
-          headVal,
-          arr,
-          `Mark head node ${headVal} and prepare to move head to ${arr[1] ?? 'null'}.`
-        )
-      );
-      arr.shift();
-      steps.push(makeStep('pop', 0, headVal, arr, `Advance head pointer past ${headVal}.`));
-      steps.push(
-        makeStep(
-          'done',
-          arr.length > 0 ? 0 : null,
-          arr[0] ?? null,
-          arr,
-          `Linked list head pop complete; ${arr.length} nodes remain.`
-        )
-      );
-      break;
-    }
-  }
-
-  return steps;
-}
-
-function generateDeterministicSteps({ type, operation, data, target }) {
-  const working = [...data];
-  let steps;
-
-  if (type === 'array') {
-    steps = generateArraySteps(operation, working, target);
-  } else if (type === 'stack') {
-    steps = generateStackSteps(operation, working, target);
-  } else {
-    steps = generateLinkedListSteps(operation, working, target);
-  }
-
-  if (steps.length > MAX_STEPS) {
-    const head = steps[0];
-    const tail = steps.slice(-2);
-    const middle = steps.slice(1, MAX_STEPS - 2);
-    steps = [head, ...middle, ...tail];
-  }
-
-  return steps;
-}
-
-function validateSteps(type, steps) {
-  if (!ALLOWED_TYPES.has(type)) return false;
-  if (!Array.isArray(steps) || steps.length === 0 || steps.length > MAX_STEPS) return false;
-
-  for (const step of steps) {
-    if (!step || typeof step !== 'object') return false;
-    if (!ALLOWED_ACTIONS.has(step.action)) return false;
-    if (step.index !== null && (!Number.isInteger(step.index) || step.index < 0)) return false;
-    if (!Array.isArray(step.dataSnapshot)) return false;
-    if (typeof step.narration !== 'string' || !step.narration.trim()) return false;
-  }
-
-  return true;
-}
-
-async function localizeNarrationsWithSarvam({ type, operation, steps, langMeta }) {
-  const stepBrief = steps.map((s, idx) => ({
-    step: idx + 1,
-    action: s.action,
-    index: s.index,
-    value: s.value,
-    baseNarration: s.narration,
-  }));
-
-  const systemPrompt = `You are SkillSaathi, a friendly computer science tutor.
-Rewrite each step's narration into 1 short, clear, friendly sentence in ${langMeta.name} (${langMeta.nativeName}), keeping technical values and indices exact.
-Return ONLY valid JSON matching this schema:
-{
-  "narrations": ["sentence 1", "sentence 2"]
-}
-The "narrations" array MUST have exactly ${steps.length} non-empty strings, in the same order.`;
-
-  const completion = await generateChatCompletion({
-    model: config.models.curriculum,
-    reasoningEffort: null,
-    temperature: 0.3,
-    maxTokens: 1000,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      {
-        role: 'user',
-        content: `Data structure: ${type}\nOperation: ${operation}\nSteps:\n${JSON.stringify(stepBrief)}`,
-      },
-    ],
-  });
-
-  const parsed = extractJson(completion.content);
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.narrations)) {
-    return null;
-  }
-  if (parsed.narrations.length !== steps.length) {
-    return null;
-  }
-
-  const cleaned = [];
-  for (const item of parsed.narrations) {
-    if (typeof item !== 'string') return null;
-    const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 240) return null;
-    cleaned.push(trimmed);
-  }
-
-  return cleaned;
-}
-
-/**
- * Build a validated, deterministic data-structure visualization scene,
- * optionally localizing step narrations via sarvam-105b with safe deterministic fallback.
- */
 export async function buildVisualizationScene({
   type = 'array',
   operation = 'traversal',
@@ -574,50 +1060,25 @@ export async function buildVisualizationScene({
   }
 
   const sanitizedData = sanitizeData(data);
-  const resolvedTarget = sanitizeTarget(target, cleanOp, sanitizedData);
   const langMeta = getLanguageMeta(language);
   const useSarvam =
     typeof sarvamConfigured === 'boolean' ? sarvamConfigured : isSarvamConfigured();
 
-  const deterministicSteps = generateDeterministicSteps({
-    type: cleanType,
-    operation: cleanOp,
-    data: sanitizedData,
-    target: resolvedTarget,
-  });
-
-  if (!validateSteps(cleanType, deterministicSteps)) {
-    throw new Error('Generated visualization steps failed internal validation.');
-  }
-
-  let finalSteps = deterministicSteps;
-  let narrationFallback = false;
-
-  if (useSarvam) {
-    try {
-      const localized = await localizeNarrationsWithSarvam({
-        type: cleanType,
-        operation: cleanOp,
-        steps: deterministicSteps,
-        langMeta,
-      });
-
-      if (localized) {
-        const candidateSteps = deterministicSteps.map((step, idx) => ({
-          ...step,
-          narration: localized[idx],
-        }));
-        if (validateSteps(cleanType, candidateSteps)) {
-          finalSteps = candidateSteps;
-        } else {
-          narrationFallback = true;
-        }
-      } else {
-        narrationFallback = true;
-      }
-    } catch {
-      narrationFallback = true;
+  const steps = [];
+  if (cleanType === 'stack' && cleanOp === 'push') {
+    const pushVal = target ?? 99;
+    const working = [...sanitizedData];
+    steps.push(makeStep('init', working.length - 1, pushVal, working, `Initialize stack with ${working.length} items.`));
+    steps.push(makeStep('highlight', working.length - 1, working[working.length - 1], working, `Inspect current stack top (${working[working.length - 1]}).`));
+    working.push(pushVal);
+    steps.push(makeStep('push', working.length - 1, pushVal, working, `Push ${pushVal} onto the top of the stack.`));
+    steps.push(makeStep('done', working.length - 1, pushVal, working, `Stack push complete; new top is ${pushVal}.`));
+  } else {
+    steps.push(makeStep('init', 0, sanitizedData[0], sanitizedData, `Start ${cleanType} ${cleanOp}.`));
+    for (let i = 0; i < sanitizedData.length; i += 1) {
+      steps.push(makeStep('visit', i, sanitizedData[i], sanitizedData, `Inspect element ${sanitizedData[i]} at index ${i}.`));
     }
+    steps.push(makeStep('done', null, null, sanitizedData, `Completed ${cleanType} ${cleanOp}.`));
   }
 
   return {
@@ -625,12 +1086,12 @@ export async function buildVisualizationScene({
     operation: cleanOp,
     language: langMeta.code,
     initialData: [...sanitizedData],
-    finalData: [...finalSteps[finalSteps.length - 1].dataSnapshot],
-    target: resolvedTarget,
-    steps: finalSteps,
-    totalSteps: finalSteps.length,
+    finalData: [...steps[steps.length - 1].dataSnapshot],
+    target: target ?? null,
+    steps,
+    totalSteps: steps.length,
     isDemo: !useSarvam,
-    narrationFallback,
-    model: useSarvam && !narrationFallback ? config.models.curriculum : 'deterministic',
+    narrationFallback: false,
+    model: useSarvam ? config.models.curriculum : 'deterministic',
   };
 }

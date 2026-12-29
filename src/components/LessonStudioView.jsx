@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Play,
@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import { api, createAudioFromBase64 } from '../api/client.js';
 import AskTutorModal from './AskTutorModal.jsx';
-import VisualizerModal from './VisualizerModal.jsx';
 import TeachBackPanel from './TeachBackPanel.jsx';
 import MarkdownText from '../utils/markdown.jsx';
 
@@ -50,6 +49,7 @@ export default function LessonStudioView({
   onLessonCompleted,
   onNewTutorMessages,
   onAskTutor,
+  onVisualize,
   onCreateCourse,
 }) {
   const [loadingLesson, setLoadingLesson] = useState(false);
@@ -61,7 +61,6 @@ export default function LessonStudioView({
   const [showObjectives, setShowObjectives] = useState(false);
   const [mcqAnswers, setMcqAnswers] = useState({});
   const [askModal, setAskModal] = useState(null);
-  const [visualizerOpen, setVisualizerOpen] = useState(false);
 
   // Bulbul TTS state
   const [ttsState, setTtsState] = useState('idle'); // idle | loading | playing
@@ -121,6 +120,26 @@ export default function LessonStudioView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [course?.id, currentLesson?.id, language]);
+
+  function openLessonVisualizer() {
+    if (!currentLesson || !currentContent) return;
+    const parts = [
+      currentContent.explanation,
+      ...(currentContent.examples || []).map(
+        (ex) => `${ex.title || ''}\n${ex.description || ''}\n${ex.code || ''}`
+      ),
+      ...(currentContent.keyTakeaways || []),
+    ].filter(Boolean);
+    onVisualize?.({
+      sourceType: 'lesson',
+      sourceId: currentLesson.id,
+      title: currentLesson.title,
+      skill: course.skill,
+      level: course.level,
+      content: parts.join('\n\n'),
+      targetLanguage: 'auto',
+    });
+  }
 
   function stopAllAudio() {
     if (audioRef.current) {
@@ -545,7 +564,7 @@ export default function LessonStudioView({
 
                   <button
                     type="button"
-                    onClick={() => setVisualizerOpen(true)}
+                    onClick={openLessonVisualizer}
                     disabled={loadingLesson || !currentContent}
                     className="tactile-btn bg-sky text-ink px-3.5 py-1.5 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
                   >
@@ -717,8 +736,26 @@ export default function LessonStudioView({
                     </div>
 
                     {exerciseFeedback && (
-                      <div className="rounded-2xl bg-green/20 border-2 border-ink p-4 text-sm font-semibold text-ink whitespace-pre-line">
-                        {exerciseFeedback}
+                      <div className="rounded-2xl bg-green/20 border-2 border-ink p-4 text-sm font-semibold text-ink space-y-2.5">
+                        <div className="whitespace-pre-line">{exerciseFeedback}</div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onVisualize?.({
+                              sourceType: 'exercise',
+                              sourceId: `ex_${currentLesson.id}`,
+                              title: `Exercise: ${currentLesson.title}`,
+                              skill: course.skill,
+                              level: course.level,
+                              content: `Prompt: ${currentContent.exercise.prompt}\nLearner Answer: ${exerciseInput}\nFeedback: ${exerciseFeedback}`,
+                              targetLanguage: 'auto',
+                            })
+                          }
+                          className="tactile-btn bg-sky text-ink px-3 py-1 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Visualize It
+                        </button>
                       </div>
                     )}
                   </div>
@@ -781,10 +818,30 @@ export default function LessonStudioView({
                             })}
                           </div>
                           {answered && (
-                            <p className="text-xs font-semibold text-muted">
-                              {chosen === q.correctIndex ? 'Correct! ' : 'Explanation: '}
-                              {q.explanation}
-                            </p>
+                            <div className="space-y-1.5">
+                              <p className="text-xs font-semibold text-muted">
+                                {chosen === q.correctIndex ? 'Correct! ' : 'Explanation: '}
+                                {q.explanation}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onVisualize?.({
+                                    sourceType: 'quiz',
+                                    sourceId: `kc_${currentLesson.id}_${qIdx}`,
+                                    title: q.question,
+                                    skill: course.skill,
+                                    level: course.level,
+                                    content: `Question: ${q.question}\nCorrect Answer: ${q.options[q.correctIndex]}\nExplanation: ${q.explanation}`,
+                                    targetLanguage: 'auto',
+                                  })
+                                }
+                                className="tactile-btn bg-sky text-ink px-2.5 py-1 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                Visualize It
+                              </button>
+                            </div>
                           )}
                         </div>
                       );
@@ -841,17 +898,6 @@ export default function LessonStudioView({
         revealAnswerAllowed={Boolean(askModal?.revealAnswerAllowed)}
         language={language}
         onFetchHint={api.askTutorHint}
-      />
-
-      <VisualizerModal
-        open={visualizerOpen}
-        onClose={() => setVisualizerOpen(false)}
-        lessonTitle={currentLesson?.title || ''}
-        defaultTopic={`${course.skill} ${currentLesson?.title || ''}`}
-        language={language}
-        sarvamConfigured={sarvamConfigured}
-        onGenerateScene={api.generateVisualization}
-        onSpeakText={(text, lang) => api.synthesizeSpeech({ text, languageCode: lang })}
       />
 
       {/* RIGHT COLUMN: Stuck? Just ask. Voice Tutor */}
@@ -920,8 +966,26 @@ export default function LessonStudioView({
         )}
 
         {latestReply && (
-          <div className="rounded-2xl bg-[#F6F7FC] border-2 border-ink p-3.5 text-left text-xs font-semibold text-ink leading-relaxed max-h-52 overflow-y-auto">
+          <div className="rounded-2xl bg-[#F6F7FC] border-2 border-ink p-3.5 text-left text-xs font-semibold text-ink leading-relaxed max-h-56 overflow-y-auto space-y-2">
             <MarkdownText text={latestReply.content} />
+            <button
+              type="button"
+              onClick={() =>
+                onVisualize?.({
+                  sourceType: 'tutor',
+                  sourceId: latestReply.id || `tutor_${currentLesson?.id || 'reply'}`,
+                  title: `Tutor: ${currentLesson?.title || course.skill}`,
+                  skill: course.skill,
+                  level: course.level,
+                  content: latestReply.content,
+                  targetLanguage: 'auto',
+                })
+              }
+              className="tactile-btn bg-sky text-ink px-2.5 py-1 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Eye className="w-3 h-3" />
+              Visualize It
+            </button>
           </div>
         )}
 

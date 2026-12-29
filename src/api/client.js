@@ -102,6 +102,20 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  planVisualizationOutline: (payload) =>
+    request('/visualize/outline', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  generateVisualizationSection: (payload) =>
+    request('/visualize/section', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   submitTeachBack: ({ courseId, lessonId, audioBlob, transcriptText, language = 'en-IN' }) => {
     if (audioBlob) {
       const form = new FormData();

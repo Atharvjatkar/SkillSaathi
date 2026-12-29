@@ -11,6 +11,7 @@ import {
   Wrench,
   Check,
   Award,
+  Eye,
 } from 'lucide-react';
 import { api, createAudioFromBase64 } from '../api/client.js';
 import MarkdownText from '../utils/markdown.jsx';
@@ -31,6 +32,7 @@ export default function TutorView({
   onNewMessages,
   onRoadmapUpdated,
   onOpenCreatedQuiz,
+  onVisualize,
   onCreateCourse,
 }) {
   const [input, setInput] = useState('');
@@ -391,25 +393,45 @@ export default function TutorView({
                 >
                   {isUser ? msg.content : <MarkdownText text={msg.content} />}
                   {!isUser && (
-                    <div className="mt-2 pt-2 border-t border-ink/15 flex items-center justify-between gap-4">
+                    <div className="mt-2 pt-2 border-t border-ink/15 flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-bold text-muted">
                         {msg.isDemo ? 'Demo response' : 'Sarvam Tutor'}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => speakText(msg.content, msg.id)}
-                        className="tactile-btn inline-flex items-center gap-1 text-xs font-extrabold text-ink bg-yellow px-3 py-1 cursor-pointer"
-                      >
-                        {playingId === msg.id ? (
-                          <>
-                            <Square className="w-3 h-3 fill-ink" /> Stop
-                          </>
-                        ) : (
-                          <>
-                            <Volume2 className="w-3.5 h-3.5" /> Play
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onVisualize?.({
+                              sourceType: 'tutor',
+                              sourceId: msg.id,
+                              title: `Tutor: ${currentLesson?.title || course?.skill || 'Concept'}`,
+                              skill: course?.skill || '',
+                              level: course?.level || 'Beginner',
+                              content: msg.content,
+                              targetLanguage: 'auto',
+                            })
+                          }
+                          className="tactile-btn inline-flex items-center gap-1 text-xs font-extrabold text-ink bg-sky px-3 py-1 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Visualize It
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => speakText(msg.content, msg.id)}
+                          className="tactile-btn inline-flex items-center gap-1 text-xs font-extrabold text-ink bg-yellow px-3 py-1 cursor-pointer"
+                        >
+                          {playingId === msg.id ? (
+                            <>
+                              <Square className="w-3 h-3 fill-ink" /> Stop
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="w-3.5 h-3.5" /> Play
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

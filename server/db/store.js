@@ -110,6 +110,24 @@ db.exec(`
     quizzes_taken INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, date)
   );
+
+  CREATE TABLE IF NOT EXISTS visualization_cache (
+    session_id TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    outline_json TEXT NOT NULL,
+    sections_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, cache_key)
+  );
+
+  CREATE TABLE IF NOT EXISTS tts_cache (
+    cache_key TEXT PRIMARY KEY,
+    language_code TEXT NOT NULL,
+    speaker TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    audio_base64 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `);
 
 function todayIsoDate() {
@@ -420,6 +438,100 @@ function calculateStreak(dailyLogs) {
     cursor.setUTCDate(cursor.getUTCDate() - 1);
   }
   return streak;
+}
+
+export function getCachedVisualization(sessionId, cacheKey) {
+  const row = db
+    .prepare(
+      `SELECT outline_json, sections_json, updated_at FROM visualization_cache WHERE session_id = ? AND cache_key = ?`
+    )
+    .get(sessionId, cacheKey);
+  if (!row) return null;
+  try {
+    return {
+      outline: JSON.parse(row.outline_json),
+      sections: JSON.parse(row.sections_json || '{}'),
+      updatedAt: row.updated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveVisualizationOutline(sessionId, cacheKey, outline) {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO visualization_cache (session_id, cache_key, outline_json, sections_json, updated_at)
+     VALUES (?, ?, ?, '{}', ?)
+     ON CONFLICT(session_id, cache_key) DO UPDATE SET
+       outline_json = excluded.outline_json,
+       sections_json = '{}',
+       updated_at = excluded.updated_at`
+  ).run(sessionId, cacheKey, JSON.stringify(outline), now);
+}
+
+export function saveVisualizationSection(
+  sessionId,
+  cacheKey,
+  sectionKey,
+  sectionPayload,
+  fallbackOutline = null
+) {
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare(`SELECT sections_json FROM visualization_cache WHERE session_id = ? AND cache_key = ?`)
+    .get(sessionId, cacheKey);
+
+  let sections = {};
+  if (existing?.sections_json) {
+    try {
+      sections = JSON.parse(existing.sections_json);
+    } catch {
+      sections = {};
+    }
+  }
+  sections[sectionKey] = sectionPayload;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE visualization_cache SET sections_json = ?, updated_at = ? WHERE session_id = ? AND cache_key = ?`
+    ).run(JSON.stringify(sections), now, sessionId, cacheKey);
+  } else if (fallbackOutline) {
+    db.prepare(
+      `INSERT INTO visualization_cache (session_id, cache_key, outline_json, sections_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(sessionId, cacheKey, JSON.stringify(fallbackOutline), JSON.stringify(sections), now);
+  }
+}
+
+export function getCachedTts(cacheKey) {
+  const row = db
+    .prepare(
+      `SELECT language_code, speaker, mime_type, audio_base64 FROM tts_cache WHERE cache_key = ?`
+    )
+    .get(cacheKey);
+  if (!row) return null;
+  return {
+    languageCode: row.language_code,
+    speaker: row.speaker,
+    mimeType: row.mime_type,
+    audioBase64: row.audio_base64,
+    cached: true,
+  };
+}
+
+export function saveCachedTts(cacheKey, { languageCode, speaker, mimeType, audioBase64 }) {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT OR REPLACE INTO tts_cache (cache_key, language_code, speaker, mime_type, audio_base64, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(cacheKey, languageCode, speaker, mimeType, audioBase64, now);
+
+  db.prepare(
+    `DELETE FROM tts_cache WHERE cache_key NOT IN (
+       SELECT cache_key FROM tts_cache ORDER BY created_at DESC LIMIT 200
+     )`
+  ).run();
 }
 
 export function getAppState(sessionId) {

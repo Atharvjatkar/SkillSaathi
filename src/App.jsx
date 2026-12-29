@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { api } from './api/client.js';
 import { ensureScriptFont } from './utils/fonts.js';
@@ -8,6 +8,7 @@ import CourseBuilderView from './components/CourseBuilderView.jsx';
 import LessonStudioView from './components/LessonStudioView.jsx';
 import TutorView from './components/TutorView.jsx';
 import QuizArenaView from './components/QuizArenaView.jsx';
+import VisualizerModal, { unlockAudioEl } from './components/VisualizerModal.jsx';
 
 export default function App() {
   const [state, setState] = useState(null);
@@ -21,6 +22,16 @@ export default function App() {
   const [isGeneratingCourse, setIsGeneratingCourse] = useState(false);
   const [builderError, setBuilderError] = useState('');
   const [externalQuiz, setExternalQuiz] = useState(null);
+  const [visualizerRequest, setVisualizerRequest] = useState(null);
+  const sharedVisualizerAudioRef = useRef(null);
+
+  function handleOpenVisualizer(req) {
+    if (!sharedVisualizerAudioRef.current && typeof Audio !== 'undefined') {
+      sharedVisualizerAudioRef.current = new Audio();
+    }
+    unlockAudioEl(sharedVisualizerAudioRef.current);
+    setVisualizerRequest(req);
+  }
 
   useEffect(() => {
     refreshState();
@@ -115,13 +126,18 @@ export default function App() {
     }));
   }
 
+  function mergeAppState(nextState) {
+    if (!nextState) return;
+    setState((prev) => ({ ...(prev || {}), ...nextState }));
+  }
+
   async function handleLessonCompleted(courseId, lessonId, durationMinutes, knowledgeScore) {
     const res = await api.completeLesson(lessonId, {
       courseId,
       durationMinutes,
       knowledgeScore,
     });
-    setState(res.state);
+    mergeAppState(res.state);
   }
 
   function handleNewTutorMessages(courseId, newMsgs) {
@@ -223,6 +239,7 @@ export default function App() {
                 setActiveLessonId(lessonId);
                 setActiveTab('tutor');
               }}
+              onVisualize={handleOpenVisualizer}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>
@@ -237,11 +254,12 @@ export default function App() {
               language={language}
               sarvamConfigured={state.sarvamConfigured}
               onNewMessages={handleNewTutorMessages}
-              onRoadmapUpdated={(nextState) => setState(nextState)}
+              onRoadmapUpdated={mergeAppState}
               onOpenCreatedQuiz={(quizObj) => {
                 setExternalQuiz(quizObj);
                 setActiveTab('quiz');
               }}
+              onVisualize={handleOpenVisualizer}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>
@@ -259,14 +277,25 @@ export default function App() {
               language={language}
               externalQuiz={externalQuiz}
               onClearExternalQuiz={() => setExternalQuiz(null)}
-              onQuizSubmitted={(nextState) => setState(nextState)}
+              onQuizSubmitted={mergeAppState}
               onDeleteCourse={handleDeleteCourse}
               onOpenCourse={handleOpenCourse}
+              onVisualize={handleOpenVisualizer}
               onCreateCourse={() => setActiveTab('builder')}
             />
           </div>
         )}
       </main>
+
+      <VisualizerModal
+        open={Boolean(visualizerRequest)}
+        onClose={() => setVisualizerRequest(null)}
+        request={visualizerRequest}
+        learnerLanguage={language}
+        languages={state.languages}
+        sarvamConfigured={state.sarvamConfigured}
+        sharedAudio={sharedVisualizerAudioRef.current}
+      />
     </div>
   );
 }
